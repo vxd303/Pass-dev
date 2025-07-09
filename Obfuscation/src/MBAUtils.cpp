@@ -86,14 +86,22 @@ Value *llvm::insertLinearMBA(int64_t *params, Instruction *insertBefore) {
             M, type, false, GlobalValue::PrivateLinkage, CONST(type, randX), "x");
         GlobalVariable *yPtr = new GlobalVariable(
             M, type, false, GlobalValue::PrivateLinkage, CONST(type, randY), "y");
-        //x = builder.CreateLoad(xPtr);
-        x = builder.CreateLoad(xPtr->getType()->getPointerElementType(), xPtr, "");
-        //y = builder.CreateLoad(yPtr);
-        y = builder.CreateLoad(yPtr->getType()->getPointerElementType(), yPtr, "");
+        x = builder.CreateLoad(xPtr->getValueType(), xPtr, "x_val");
+        y = builder.CreateLoad(yPtr->getValueType(), yPtr, "y_val");
     }
-    Value *mbaExpr = builder.CreateAlloca(x->getType());
-    builder.CreateStore(ConstantInt::get(x->getType(), 0), mbaExpr);
-    mbaExpr = builder.CreateLoad(mbaExpr->getType()->getPointerElementType(), mbaExpr, "");
+    // Ensure x and y are of a type that MBA can operate on, typically integer.
+    // If x or y are pointers or other types, this MBA logic might be problematic.
+    // The type for Alloca should match the type of x (and y).
+    Type* mbaVarType = x->getType();
+    if (!mbaVarType->isIntegerTy()) {
+        // Adjust or error if x is not an integer type.
+        // This example assumes x is already an appropriate integer type.
+    }
+
+    Value *mbaExprAlloca = builder.CreateAlloca(mbaVarType, nullptr, "mbaExprAlloca");
+    builder.CreateStore(ConstantInt::get(mbaVarType, 0), mbaExprAlloca);
+    // Use getAllocatedType() for AllocaInst
+    Value *mbaExpr = builder.CreateLoad(cast<AllocaInst>(mbaExprAlloca)->getAllocatedType(), mbaExprAlloca, "mbaExpr");
 
     Value *boolExpr, *term;
     for (int i = 0; i < 15; i++) {

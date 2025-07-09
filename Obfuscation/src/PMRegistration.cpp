@@ -63,7 +63,9 @@ llvm::PassPluginLibraryInfo getSsagePluginInfo() {
             //       return false;
             // });
             // clang
-            PB.registerPipelineStartEPCallback(
+
+            // 暂时会导致报错先不用了
+            /* PB.registerPipelineStartEPCallback(
                 [](llvm::ModulePassManager &MPM, // 模块Pass 作用于某个c文件内
                    llvm::OptimizationLevel Level){
                     MPM.addPass(StringEncryptionPass(false)); // 先进行字符串加密 出现字符串加密基本块以后 再进行基本块分割和其他混淆 加大解密难度
@@ -73,13 +75,13 @@ llvm::PassPluginLibraryInfo getSsagePluginInfo() {
                     FPM.addPass(VMFlattenPass(false)); // 虚拟机控制流平坦化
                     FPM.addPass(FlatteningPass(false));       // 对于控制流平坦化 不提前开启LowerSwitch 只在控制流平坦化内调用LegacyLowerSwitch
                     FPM.addPass(MBAObfuscation(false)); // 来自 Pluto 的线性混合布尔算术混淆
-                    FPM.addPass(BogusControlFlowPass(false)); // 虚假控制流
+                    FPM.addPass(createBogusControlFlowPass(false)); // 虚假控制流
                     MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
                     MPM.addPass(FlatteningEnhanced(false)); // 来自 Pluto 的平坦化控制流增强版
-                    MPM.addPass(FunctionWrapperPass(false)); // 函数包装 理论上函数包装最好也是放在最后
+                    MPM.addPass(createFunctionWrapperPass(false)); // 函数包装 理论上函数包装最好也是放在最后
                     MPM.addPass(IndirectBranchPass(false)); // 间接指令 理论上间接指令应该放在最后
                     MPM.addPass(RewriteSymbolPass()); // 根据yaml信息 重命名特定symbols
-            });
+            }) ;*/
             // 这里的注册时机不好 弃用以下方案 改用上面的方案
             // 自动注册 需要添加 -O1 参数 然则可能部分pass不生效
             // PB.registerVectorizerStartEPCallback(

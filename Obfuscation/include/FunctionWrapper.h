@@ -1,5 +1,6 @@
 #ifndef _FUNCTION_WRAPPER_H_
 #define _FUNCTION_WRAPPER_H_
+
 // LLVM libs
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/IRBuilder.h"
@@ -34,5 +35,6 @@ namespace llvm{ // 间接跳转
             static bool isRequired() { return true; } // 直接返回true即可
     };
     FunctionWrapperPass *createFunctionWrapper(bool flag); // 创建间接跳转
+    FunctionWrapperPass createFunctionWrapperwithoutptr(bool flag);
 }
 #endif

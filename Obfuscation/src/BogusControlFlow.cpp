@@ -121,8 +121,12 @@
 namespace{
     using namespace llvm;
     static BinaryOperator *CreateFNeg(Value *Op, const Twine &Name = "", Instruction *InsertBefore = nullptr){
-        Value *zero = ConstantFP::getZeroValueForNegation(Op->getType());
-        return BinaryOperator::Create(Instruction::FSub, zero, Op, Name, InsertBefore);
+           Value *zero = ConstantFP::get(Op->getType(), 0.0); // Modern way to get float zero
+        if (InsertBefore) {
+            return BinaryOperator::Create(Instruction::FSub, zero, Op, Name, InsertBefore->getIterator());
+        } else {
+            return BinaryOperator::Create(Instruction::FSub, zero, Op, Name);
+        }
     }
 } // namespace
 
@@ -170,12 +174,12 @@ STATISTIC(FinalNumBasicBlocks, "f. Final number of basic blocks in this module")
 
 // Options for the pass
 const int defaultObfRate = 70, defaultObfTime = 2;
+// 这里被修改了防止重复
+static cl::opt<int> ObfProbRate("mmbcf_prob", cl::desc("Choose the probability [%] each basic blocks will be obfuscated by the -bcf pass"), cl::value_desc("probability rate"), cl::init(defaultObfRate), cl::Optional);
 
-static cl::opt<int> ObfProbRate("bcf_prob", cl::desc("Choose the probability [%] each basic blocks will be obfuscated by the -bcf pass"), cl::value_desc("probability rate"), cl::init(defaultObfRate), cl::Optional);
+static cl::opt<int> ObfTimes("mmbcf_loop", cl::desc("Choose how many time the -bcf pass loop on a function"), cl::value_desc("number of times"), cl::init(defaultObfTime), cl::Optional);
 
-static cl::opt<int> ObfTimes("bcf_loop", cl::desc("Choose how many time the -bcf pass loop on a function"), cl::value_desc("number of times"), cl::init(defaultObfTime), cl::Optional);
-
-static cl::opt<int> ConditionExpressionComplexity("bcf_cond_compl", cl::desc("The complexity of the expression used to generate branching condition"), cl::value_desc("Complexity"), cl::init(3), cl::Optional);
+static cl::opt<int> ConditionExpressionComplexity("mmbcf_cond_compl", cl::desc("The complexity of the expression used to generate branching condition"), cl::value_desc("Complexity"), cl::init(3), cl::Optional);
 
 static Instruction::BinaryOps ops[] = {Instruction::Add, Instruction::Sub, Instruction::And, Instruction::Or, Instruction::Xor};
 
@@ -270,7 +274,7 @@ void BogusControlFlowPass::bogus(Function &F) {
  * Add bogus flow to a given basic block, according to the header's
  * description
  */
-void BogusControlFlowPass::addBogusFlow(BasicBlock *basicBlock, Function &F){
+/* void BogusControlFlowPass::addBogusFlow(BasicBlock *basicBlock, Function &F){
     // Split the block: first part with only the phi nodes and debug info and
     // terminator
     //                  created by splitBasicBlock. (-> No instruction)
@@ -281,7 +285,7 @@ void BogusControlFlowPass::addBogusFlow(BasicBlock *basicBlock, Function &F){
     // part, because they actually are updated in the second part according to
     // them.
     BasicBlock::iterator i1 = basicBlock->begin();
-    if (basicBlock->getFirstNonPHIOrDbgOrLifetime()){
+     if (basicBlock->getFirstNonPHIOrDbgOrLifetime() != basicBlock->end()){
         i1 = (BasicBlock::iterator)basicBlock->getFirstNonPHIOrDbgOrLifetime();
     }
     Twine *var;
@@ -350,8 +354,89 @@ void BogusControlFlowPass::addBogusFlow(BasicBlock *basicBlock, Function &F){
     }
     DEBUG_WITH_TYPE("gen", errs() << "bcf: Terminator original basic block: ok\n");
     DEBUG_WITH_TYPE("gen", errs() << "bcf: End of addBogusFlow().\n");
-}
+} */
+void BogusControlFlowPass::addBogusFlow(BasicBlock *basicBlock, Function &F){
+    BasicBlock::iterator i1 = basicBlock->begin();
+    // Error 2 Fix: Check iterator against end()
+    if (basicBlock->getFirstNonPHIOrDbgOrLifetime() != basicBlock->end()){
+        i1 = basicBlock->getFirstNonPHIOrDbgOrLifetime();
+    }
+    // Twine *var; // Twine can be constructed on the fly
+    // var = new Twine("originalBB"); // Avoid heap allocation for Twine if possible
+    BasicBlock *originalBB = basicBlock->splitBasicBlock(i1, "originalBB");
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: First and original basic blocks: ok\n");
 
+    BasicBlock *alteredBB = createAlteredBasicBlock(originalBB, "alteredBB", &F);
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: Altered basic block: ok\n");
+
+    alteredBB->getTerminator()->eraseFromParent();
+    Instruction* oldTerminator = basicBlock->getTerminator(); // Save old terminator before erasing
+
+    // Preparing a condition..
+    Value *LHS_float = ConstantFP::get(Type::getFloatTy(F.getContext()), 1.0);
+    Value *RHS_float = ConstantFP::get(Type::getFloatTy(F.getContext()), 1.0);
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: Value LHS and RHS created\n");
+
+    // Use IRBuilder for creating instructions
+    IRBuilder<> builder(basicBlock); // Builder for the first block (basicBlock)
+    if (oldTerminator) {
+        builder.SetInsertPoint(oldTerminator); // Insert before the old terminator
+    }
+
+
+    // Error 3 Fix: Use IRBuilder to create FCmpInst
+    Value *condition = builder.CreateFCmp(FCmpInst::FCMP_TRUE, LHS_float, RHS_float, "condition");
+    if (oldTerminator) oldTerminator->eraseFromParent(); // Now erase old terminator
+
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: Always true condition created\n");
+
+    BranchInst::Create(originalBB, alteredBB, condition, basicBlock);
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: Terminator instruction in first basic block: ok\n");
+
+    // The altered block loop back on the original one.
+    BranchInst::Create(originalBB, alteredBB); // This creates a terminator for alteredBB
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: Terminator instruction in altered block: ok\n");
+
+    BasicBlock::iterator i_orig_end = originalBB->end();
+    Instruction* originalBB_old_term = nullptr;
+    if (i_orig_end != originalBB->begin()) { // Check if originalBB is not empty
+        --i_orig_end; // Move to the last instruction (terminator)
+        if (i_orig_end->isTerminator()) {
+            originalBB_old_term = &*i_orig_end;
+        }
+    }
+    
+    BasicBlock *originalBBpart2 = originalBB->splitBasicBlock(originalBB_old_term ? originalBB_old_term : originalBB->getTerminator(), "originalBBpart2");
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: Terminator part of the original basic block" << " is isolated\n");
+    
+    Instruction* currentOriginalBBTerminator = originalBB->getTerminator();
+    IRBuilder<> builderOriginalBB(originalBB);
+    if(currentOriginalBBTerminator) {
+        builderOriginalBB.SetInsertPoint(currentOriginalBBTerminator);
+    }
+
+    // Error 4 Fix: Use IRBuilder
+    Value *condition2 = builderOriginalBB.CreateFCmp(CmpInst::FCMP_TRUE, LHS_float, RHS_float, "condition2");
+    if(currentOriginalBBTerminator) currentOriginalBBTerminator->eraseFromParent();
+
+
+    switch (llvm::cryptoutils->get_uint16_t() % 2) {
+        case 0: {
+            BranchInst::Create(originalBBpart2, originalBB, condition2, originalBB);
+            break;
+        }
+        case 1: {
+            BranchInst::Create(originalBBpart2, alteredBB, condition2, originalBB);
+            break;
+        }
+        default: { // Should not happen with % 2, but good for safety
+            BranchInst::Create(originalBBpart2, originalBB, condition2, originalBB);
+            break;
+        }
+    }
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: Terminator original basic block: ok\n");
+    DEBUG_WITH_TYPE("gen", errs() << "bcf: End of addBogusFlow().\n");
+}
 /* createAlteredBasicBlock
  *
  * This function return a basic block similar to a given one.
@@ -552,7 +637,7 @@ BasicBlock *BogusControlFlowPass::createAlteredBasicBlock(BasicBlock *basicBlock
     for (Instruction &I : *alteredBB) {
       if (CallInst *CI = dyn_cast<CallInst>(&I)) {
         if (CI->getCalledFunction() != nullptr &&
-            CI->getCalledFunction()->getName().startswith("llvm.dbg")) {
+            CI->getCalledFunction()->getName().starts_with("llvm.dbg")) {
           toRemove.push_back(CI);
         }
       }
@@ -649,8 +734,10 @@ bool BogusControlFlowPass::doF(Module &M) {
       Constant *RHSC = ConstantInt::get(I32Ty, cryptoutils->get_uint32_t());
       GlobalVariable *LHSGV = new GlobalVariable(M, Type::getInt32Ty(M.getContext()), false, GlobalValue::PrivateLinkage, LHSC, "LHSGV");
       GlobalVariable *RHSGV = new GlobalVariable(M, Type::getInt32Ty(M.getContext()), false, GlobalValue::PrivateLinkage, RHSC, "RHSGV");
-      LoadInst *LHS = IRBReal.CreateLoad(LHSGV->getType()->getPointerElementType(), LHSGV, "Initial LHS");
-      LoadInst *RHS = IRBReal.CreateLoad(RHSGV->getType()->getPointerElementType(), RHSGV, "Initial LHS");
+        // Error 5 Fix: Use getValueType() for GlobalVariable
+      LoadInst *LHS = IRBReal.CreateLoad(LHSGV->getValueType(), LHSGV, "Initial LHS");
+      LoadInst *RHS = IRBReal.CreateLoad(RHSGV->getValueType(), RHSGV, "Initial LHS");
+      
       // To Speed-Up Evaluation
       Value *emuLHS = LHSC;
       Value *emuRHS = RHSC;

@@ -45,8 +45,14 @@ namespace llvm{
     Value *substituteOr(BinaryOperator *BI);
 
     // 替换 Xor 指令
-    Value *substituteXor(BinaryOperator *BI);            
+    Value *substituteXor(BinaryOperator *BI);        
+    
+    PreservedAnalyses runOnModule(Module &M, ModuleAnalysisManager &AM);
     };
     MBAObfuscation *createMBA(bool flag);
+    MBAObfuscation createMBAwithoutprt(bool flag);
+    
+
+
 }
 #endif // LLVM_MBAOBFUSCATION_H

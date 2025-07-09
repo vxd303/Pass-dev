@@ -21,6 +21,7 @@
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Value.h"
@@ -126,6 +127,8 @@ char LowerSwitch::ID = 0;
 
 // createLowerSwitchPass - Interface to this file...
 FunctionPass *llvm::createLegacyLowerSwitchPass() { return new LowerSwitch(); }
+
+
 
 bool LowerSwitch::runOnFunction(Function &F) {
   bool Changed = false;
@@ -285,21 +288,25 @@ LowerSwitch::switchConvert(CaseItr Begin, CaseItr End, ConstantInt *LowerBound,
   // Create a new node that checks if the value is < pivot. Go to the
   // left branch if it is and right branch if not.
   Function *F = OrigBlock->getParent();
-  BasicBlock *NewNode = BasicBlock::Create(Val->getContext(), "NodeBlock");
+  BasicBlock *NewNode = BasicBlock::Create(
+      Val->getContext(), "NodeBlock", F, OrigBlock->getNextNode()); // 立即插入
 
-  ICmpInst *Comp = new ICmpInst(ICmpInst::ICMP_SLT, Val, Pivot.Low, "Pivot");
+  IRBuilder<> B(NewNode); // 构建器自动在块末尾插入
+  Value *Cmp =
+      B.CreateICmpSLT(Val, Pivot.Low, "Pivot"); // i1 Cmp = (Val < Pivot)
 
+  /*==================== 4. 递归生成左右子树块 =====================*/
   BasicBlock *LBranch =
       switchConvert(LHS.begin(), LHS.end(), LowerBound, NewUpperBound, Val,
                     NewNode, OrigBlock, Default, UnreachableRanges);
+
   BasicBlock *RBranch =
       switchConvert(RHS.begin(), RHS.end(), NewLowerBound, UpperBound, Val,
                     NewNode, OrigBlock, Default, UnreachableRanges);
 
-  F->getBasicBlockList().insert(++OrigBlock->getIterator(), NewNode);
-  NewNode->getInstList().push_back(Comp);
+  /*====================== 5. 结束本块，添加跳转 ====================*/
+  B.CreateCondBr(Cmp, LBranch, RBranch);
 
-  BranchInst::Create(LBranch, RBranch, Comp, NewNode);
   return NewNode;
 }
 
@@ -311,39 +318,34 @@ BasicBlock *LowerSwitch::newLeafBlock(CaseRange &Leaf, Value *Val,
                                       BasicBlock *OrigBlock,
                                       BasicBlock *Default) {
   Function *F = OrigBlock->getParent();
-  BasicBlock *NewLeaf = BasicBlock::Create(Val->getContext(), "LeafBlock");
-  F->getBasicBlockList().insert(++OrigBlock->getIterator(), NewLeaf);
+  // Create NewLeaf and insert it into the function right after OrigBlock
+  BasicBlock *NewLeaf = BasicBlock::Create(Val->getContext(), "LeafBlock", F,
+                                           OrigBlock->getNextNode());
 
-  // Emit comparison
+  IRBuilder<> Builder(NewLeaf); // Inserts instructions at the end of NewLeaf
+
   ICmpInst *Comp = nullptr;
   if (Leaf.Low == Leaf.High) {
-    // Make the seteq instruction...
-    Comp =
-        new ICmpInst(*NewLeaf, ICmpInst::ICMP_EQ, Val, Leaf.Low, "SwitchLeaf");
+    Comp = cast<ICmpInst>(Builder.CreateICmpEQ(Val, Leaf.Low, "SwitchLeaf"));
   } else {
-    // Make range comparison
     if (Leaf.Low->isMinValue(true /*isSigned*/)) {
-      // Val >= Min && Val <= Hi --> Val <= Hi
-      Comp = new ICmpInst(*NewLeaf, ICmpInst::ICMP_SLE, Val, Leaf.High,
-                          "SwitchLeaf");
+      Comp =
+          cast<ICmpInst>(Builder.CreateICmpSLE(Val, Leaf.High, "SwitchLeaf"));
     } else if (Leaf.Low->isZero()) {
-      // Val >= 0 && Val <= Hi --> Val <=u Hi
-      Comp = new ICmpInst(*NewLeaf, ICmpInst::ICMP_ULE, Val, Leaf.High,
-                          "SwitchLeaf");
+      Comp =
+          cast<ICmpInst>(Builder.CreateICmpULE(Val, Leaf.High, "SwitchLeaf"));
     } else {
-      // Emit V-Lo <=u Hi-Lo
       Constant *NegLo = ConstantExpr::getNeg(Leaf.Low);
-      Instruction *Add = BinaryOperator::CreateAdd(
-          Val, NegLo, Val->getName() + ".off", NewLeaf);
+      Value *Add = Builder.CreateAdd(Val, NegLo, Val->getName() + ".off");
       Constant *UpperBound = ConstantExpr::getAdd(NegLo, Leaf.High);
-      Comp = new ICmpInst(*NewLeaf, ICmpInst::ICMP_ULE, Add, UpperBound,
-                          "SwitchLeaf");
+      Comp =
+          cast<ICmpInst>(Builder.CreateICmpULE(Add, UpperBound, "SwitchLeaf"));
     }
   }
 
   // Make the conditional branch...
   BasicBlock *Succ = Leaf.BB;
-  BranchInst::Create(Succ, Default, Comp, NewLeaf);
+  Builder.CreateCondBr(Comp, Succ, Default);
 
   // If there were any PHI nodes in this successor, rewrite one entry
   // from OrigBlock to come from NewLeaf.
@@ -528,7 +530,8 @@ void LowerSwitch::processSwitchInst(SwitchInst *SI,
   // Create a new, empty default block so that the new hierarchy of
   // if-then statements go to this and the PHI nodes are happy.
   BasicBlock *NewDefault = BasicBlock::Create(SI->getContext(), "NewDefault");
-  F->getBasicBlockList().insert(Default->getIterator(), NewDefault);
+  BranchInst::Create(
+      Default, NewDefault); // Branch from NewDefault to the original Default
   BranchInst::Create(Default, NewDefault);
 
   BasicBlock *SwitchBlock =
@@ -544,7 +547,7 @@ void LowerSwitch::processSwitchInst(SwitchInst *SI,
 
   // We are now done with the switch instruction, delete it.
   BasicBlock *OldDefault = SI->getDefaultDest();
-  CurBlock->getInstList().erase(SI);
+  SI->eraseFromParent(); // Removes SI from CurBlock
 
   // If the Default block has no more predecessors just add it to DeleteList.
   if (pred_begin(OldDefault) == pred_end(OldDefault))

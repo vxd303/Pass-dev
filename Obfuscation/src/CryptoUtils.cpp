@@ -26,11 +26,14 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <random>
 #include <string>
+#include <thread>
 
 #ifdef ENDIAN_LITTLE
 
@@ -124,9 +127,9 @@
 #define AES_TE4_3(x) AES_PRECOMP_TE4_3[(x)]
 
 #define DUMP(x, l, s)                                                          \
-  std::fprintf(stderr, "%s :", (s));                                                \
+  std::fprintf(stderr, "%s :", (s));                                           \
   for (int ii = 0; ii < (l); ii++) {                                           \
-    std::fprintf(stderr, "%02hhX", *((x) + ii));                                    \
+    std::fprintf(stderr, "%02hhX", *((x) + ii));                               \
   }                                                                            \
   std::fprintf(stderr, "\n");
 
@@ -135,7 +138,7 @@
 #define Ch(x, y, z) (z ^ (x & (y ^ z)))
 #define Maj(x, y, z) (((x | y) & z) | (x & y))
 #define S(x, n) RORc((x), (n))
-#define R1(x, n) (((x)&0xFFFFFFFFUL) >> (n))
+#define R1(x, n) (((x) & 0xFFFFFFFFUL) >> (n))
 #define Sigma0(x) (S(x, 2) ^ S(x, 13) ^ S(x, 22))
 #define Sigma1(x) (S(x, 6) ^ S(x, 11) ^ S(x, 25))
 #define Gamma0(x) (S(x, 7) ^ S(x, 18) ^ R1(x, 3))
@@ -149,8 +152,8 @@
   h = t0 + t1;
 
 #define RORc(x, y)                                                             \
-  (((((unsigned long)(x)&0xFFFFFFFFUL) >> (unsigned long)((y)&31)) |           \
-    ((unsigned long)(x) << (unsigned long)(32 - ((y)&31)))) &                  \
+  (((((unsigned long)(x) & 0xFFFFFFFFUL) >> (unsigned long)((y) & 31)) |       \
+    ((unsigned long)(x) << (unsigned long)(32 - ((y) & 31)))) &                \
    0xFFFFFFFFUL)
 // Stats
 #define DEBUG_TYPE "CryptoUtils"
@@ -614,7 +617,19 @@ const uint32_t masks[32] = {
     0x00000040UL, 0x00000020UL, 0x00000010UL, 0x00000008UL, 0x00000004UL,
     0x00000002UL, 0x00000001UL};
 
-CryptoUtils::CryptoUtils() { seeded = false; }
+CryptoUtils::CryptoUtils() : idx(0), seeded(false) {
+  // 初始化所有成员为安全状态
+  memset(key, 0, sizeof(key));
+  memset(ks, 0, sizeof(ks));
+  memset(ctr, 0, sizeof(ctr));
+  memset(pool, 0, sizeof(pool));
+  // seed string 默认构造为空字符串
+
+  // 尝试自动播种
+  if (!myprng_seed()) {
+    errs() << "CryptoUtils: Warning - Failed to seed PRNG in constructor\n";
+  }
+}
 
 unsigned CryptoUtils::scramble32(const unsigned in, const char key[16]) {
   assert(key != NULL && "CryptoUtils::scramble key=NULL");
@@ -656,48 +671,272 @@ unsigned CryptoUtils::scramble32(const unsigned in, const char key[16]) {
   return tmpA ^ tmpB;
 }
 
-bool CryptoUtils::prng_seed(std::string const &_seed) {
+// bool CryptoUtils::myprng_seed(std::string const &_seed) {
+//   unsigned char s[16];
+//   unsigned int i = 0;
+
+//   /* We accept a prefix "0x" */
+//   if (!(_seed.size() == 32 || _seed.size() == 34)) {
+//     errs() << "The AES-CTR PRNG seeding mechanism is expecting a 16-byte
+//     value "
+//               "expressed in hexadecimal, like DEAD....BEEF\n";
+//     return false;
+//   }
+
+//   seed = _seed;
+
+//   if (_seed.size() == 34) {
+//     // Assuming that the two first characters are "0x"
+//     i = 2;
+//   }
+
+//   for (unsigned int j = 0; i < _seed.size(); i += 2, j++) {
+//     std::string byte = _seed.substr(i, 2);
+//     s[j] = (unsigned char)(int)strtol(byte.c_str(), NULL, 16);
+//   }
+
+//   // _seed is defined to be the
+//   // key initial value
+//   memcpy(key, s, 16);
+//   DEBUG_WITH_TYPE("cryptoutils", dbgs()
+//                                      << "CPNRG seeded with " << _seed <<
+//                                      "\n");
+
+//   // ctr is initialized to all-zeroes
+//   memset(ctr, 0, 16);
+
+//   // Once the seed is there, we compute the
+//   // AES128 key-schedule
+//   aes_compute_ks(ks, key);
+
+//   seeded = true;
+
+//   // We are now ready to fill the pool with
+//   // cryptographically secure pseudo-random
+//   // values.
+//   populate_pool();
+//   return true;
+// }
+
+// 实现拷贝构造函数
+CryptoUtils::CryptoUtils(const CryptoUtils &other) : idx(0), seeded(false) {
+  // 初始化所有成员
+  memset(key, 0, sizeof(key));
+  memset(ks, 0, sizeof(ks));
+  memset(ctr, 0, sizeof(ctr));
+  memset(pool, 0, sizeof(pool));
+
+  if (other.seeded) {
+    try {
+      // 如果源对象已播种，复制其状态
+      memcpy(key, other.key, sizeof(key));
+      memcpy(ks, other.ks, sizeof(ks));
+      memcpy(ctr, other.ctr, sizeof(ctr));
+      memcpy(pool, other.pool, sizeof(pool));
+      idx = other.idx;
+      seed = other.seed; // 这里可能抛出 bad_alloc
+      seeded = true;
+    } catch (const std::bad_alloc &e) {
+      // 如果字符串复制失败，尝试重新播种
+      errs() << "CryptoUtils: Memory allocation failed in copy constructor, "
+                "attempting to reseed Reason: \n"
+             << e.what() << "\n";
+      if (!myprng_seed()) {
+        errs() << "CryptoUtils: Warning - Failed to seed PRNG in copy "
+                  "constructor after allocation failure\n";
+      }
+    }
+  } else {
+    // 如果源对象未播种，尝试重新播种
+    int retry_count = 3;
+    while (retry_count > 0 &&
+           !myprng_seed()) { // 现在会调用增强版的 myprng_seed()
+      retry_count--;
+      if (retry_count > 0) {
+        errs() << "CryptoUtils: Retrying PRNG seeding (" << (3 - retry_count)
+               << "/3)\n";
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+
+    if (!seeded) { // seeded 是成员变量，会被 myprng_seed() 设置
+      errs() << "CryptoUtils: Warning - Failed to seed PRNG in copy "
+                "constructor after "
+             << (3 - retry_count) << " attempts\n";
+    }
+  }
+}
+
+// 实现赋值操作符
+CryptoUtils &CryptoUtils::operator=(const CryptoUtils &other) {
+  if (this != &other) {
+    if (other.seeded) {
+      memcpy(key, other.key, sizeof(key));
+      memcpy(ks, other.ks, sizeof(ks));
+      memcpy(ctr, other.ctr, sizeof(ctr));
+      memcpy(pool, other.pool, sizeof(pool));
+      idx = other.idx;
+      seed = other.seed; // 这里可能抛出 bad_alloc
+      seeded = true;
+    } else {
+      // 重置状态
+      memset(key, 0, sizeof(key));
+      memset(ks, 0, sizeof(ks));
+      memset(ctr, 0, sizeof(ctr));
+      memset(pool, 0, sizeof(pool));
+      idx = 0;
+      seed.clear();
+      seeded = false;
+
+      if (!myprng_seed()) {
+        errs() << "CryptoUtils: Warning - Failed to seed PRNG in assignment\n";
+      }
+    }
+  }
+  return *this;
+}
+#define debuglog(msg)                                                          \
+  llvm::errs().changeColor(llvm::raw_ostream::YELLOW, true)                    \
+      << "[Debug] " << __FUNCTION__ << ":" << __LINE__ << " - " << msg         \
+      << "\n",                                                                 \
+      llvm::errs().resetColor()
+bool CryptoUtils::myprng_seed(std::string const &_seed) {
+  debuglog("Starting myprng_seed with parameter: " + _seed);
+  
+  errs()
+      << "CryptoUtils::myprng_seed(std::string const &_seed) called with seed: "
+      << _seed << "\n";
+  
+  debuglog("Initializing variables for seed parsing...");
   unsigned char s[16];
+  // It's good practice to initialize i.
+  // Based on the logic, if _seed.size() == 34, i should be 2, otherwise 0.
   unsigned int i = 0;
 
+  debuglog("Checking seed string format and length...");
+  debuglog("Seed length: " + std::to_string(_seed.size()));
+  
   /* We accept a prefix "0x" */
-  if (!(_seed.size() == 32 || _seed.size() == 34)) {
+  if (!(_seed.size() == 32 ||
+        (_seed.size() == 34 && _seed.rfind("0x", 0) == 0))) {
+    debuglog("Seed format validation failed");
+    debuglog("Expected: 32 chars (hex) or 34 chars with '0x' prefix");
+    debuglog("Actual: " + std::to_string(_seed.size()) + " chars");
+    
     errs() << "The AES-CTR PRNG seeding mechanism is expecting a 16-byte value "
-              "expressed in hexadecimal, like DEAD....BEEF\n";
+              "expressed in hexadecimal (32 chars), optionally prefixed with "
+              "\"0x\" (34 chars).\n";
+    // Ensure seeded remains false or handle error more robustly
+    debuglog("Setting seeded flag to false due to format error");
+    this->seeded = false; // Explicitly set seeded to false on error
+    debuglog("Returning false from myprng_seed due to format validation failure");
     return false;
   }
 
-  seed = _seed;
+  debuglog("Seed format validation passed");
+  debuglog("Storing original seed string...");
+  this->seed = _seed; // Store the original string seed
+  debuglog("Original seed string stored successfully");
 
-  if (_seed.size() == 34) {
+  debuglog("Checking if seed has '0x' prefix...");
+  if (_seed.size() == 34) { // && _seed.rfind("0x", 0) == 0 is checked above
+    debuglog("Seed has '0x' prefix, setting start index to 2");
     // Assuming that the two first characters are "0x"
     i = 2;
+  } else {
+    debuglog("Seed has no prefix, starting from index 0");
   }
 
-  for (unsigned int j = 0; i < _seed.size(); i += 2, j++) {
-    std::string byte = _seed.substr(i, 2);
-    s[j] = (unsigned char)(int)strtol(byte.c_str(), NULL, 16);
+  // Initialize s to prevent using uninitialized values if loop doesn't fill it
+  // completely
+  debuglog("Initializing byte array to zero...");
+  memset(s, 0, sizeof(s));
+  debuglog("Byte array initialized");
+  
+  unsigned int s_idx = 0;
+  debuglog("Starting hex string parsing loop...");
+  debuglog("Parse start index: " + std::to_string(i));
+  debuglog("Expected iterations: " + std::to_string((_seed.size() - i) / 2));
+  
+  for (/* i is already set */; i + 1 < _seed.size() && s_idx < 16;
+       i += 2, s_idx++) {
+    debuglog("Processing hex pair at index " + std::to_string(i) + 
+             " (byte " + std::to_string(s_idx) + "/16)");
+    
+    std::string byte_str = _seed.substr(i, 2);
+    debuglog("Extracted hex string: '" + byte_str + "'");
+    
+    char *endptr;
+    debuglog("Calling strtol for hex conversion...");
+    long val = strtol(byte_str.c_str(), &endptr, 16);
+    debuglog("strtol result: " + std::to_string(val));
+    
+    if (*endptr != '\0') {
+      debuglog("Invalid hex character detected in: '" + byte_str + "'");
+      debuglog("Endptr points to: '" + std::string(1, *endptr) + "'");
+      
+      errs() << "Invalid hex character in seed: " << byte_str << "\n";
+      debuglog("Setting seeded flag to false due to invalid hex");
+      this->seeded = false; // Mark as not seeded on error
+      debuglog("Returning false from myprng_seed due to hex validation failure");
+      return false;
+    }
+    
+    debuglog("Hex conversion successful, storing byte value: " + std::to_string(val));
+    s[s_idx] = (unsigned char)val;
+    debuglog("Byte " + std::to_string(s_idx) + " stored successfully");
   }
 
+  debuglog("Hex parsing loop completed");
+  debuglog("Final s_idx value: " + std::to_string(s_idx));
+  debuglog("Expected s_idx: 16");
+
+  if (s_idx != 16) {
+    debuglog("Byte count validation failed");
+    debuglog("Expected 16 bytes, got: " + std::to_string(s_idx));
+    
+    errs() << "Seed string did not yield 16 bytes of data. Got: " << s_idx
+           << "\n";
+    debuglog("Setting seeded flag to false due to byte count mismatch");
+    this->seeded = false; // Mark as not seeded on error
+    debuglog("Returning false from myprng_seed due to byte count validation failure");
+    return false;
+  }
+
+  debuglog("Byte count validation passed, copying to key array...");
   // _seed is defined to be the
   // key initial value
   memcpy(key, s, 16);
+  debuglog("Key array populated successfully");
+  
   DEBUG_WITH_TYPE("cryptoutils", dbgs()
                                      << "CPNRG seeded with " << _seed << "\n");
 
+  debuglog("Initializing counter to zero...");
   // ctr is initialized to all-zeroes
   memset(ctr, 0, 16);
+  debuglog("Counter initialized successfully");
 
+  debuglog("Computing AES key schedule...");
   // Once the seed is there, we compute the
   // AES128 key-schedule
   aes_compute_ks(ks, key);
+  debuglog("AES key schedule computed successfully");
 
-  seeded = true;
-
+  debuglog("Populating random pool...");
   // We are now ready to fill the pool with
   // cryptographically secure pseudo-random
   // values.
-  populate_pool();
+  populate_pool(); // Call populate_pool() here
+  debuglog("Random pool populated successfully");
+
+  debuglog("Setting seeded flag to true...");
+  seeded = true; // Set seeded to true only after successful seeding and pool
+                 // population
+  debuglog("Seeded flag set to true");
+  
+  debuglog("myprng_seed with parameter completed successfully");
+  debuglog("Returning true from myprng_seed");
   return true;
 }
 
@@ -731,8 +970,8 @@ void CryptoUtils::populate_pool() {
 
 #if defined(_WIN64) || defined(_WIN32)
 // sic! don't change include order
-#include <windows.h>
 #include <wincrypt.h>
+#include <windows.h>
 
 struct WinDevRandom {
   WinDevRandom() : m_hcryptProv{0}, m_last_read{0} {
@@ -778,45 +1017,417 @@ private:
 };
 #endif
 
-bool CryptoUtils::prng_seed() {
+// bool CryptoUtils::myprng_seed() {
+
+// #if defined(__linux__)
+//   std::string const dev = "/dev/urandom";
+//   std::ifstream devrandom(dev);
+// #elif defined(_WIN64) || defined(_WIN32)
+//   std::string const dev = "CryptGenRandom";
+//   WinDevRandom devrandom;
+// #else
+//   std::string const dev = "/dev/random";
+//   std::ifstream devrandom(dev);
+// #endif
+
+//   if (!devrandom.good()) {
+//     errs() << "Cannot open " << dev << "\n";
+//     return false;
+//   }
+
+//   devrandom.read(key, 16);
+//   auto const gc = devrandom.gcount();
+//   if (gc != 16) {
+//     errs() << "Cannot read enough bytes got=" << gc << " want=16";
+//     return false;
+//   }
+
+//   devrandom.close();
+//   DEBUG_WITH_TYPE("cryptoutils",
+//                   dbgs() << "cryptoutils seeded with " << dev << "\n");
+
+//   std::memset(ctr, 0, 16);
+
+//   // Once the seed is there, we compute the
+//   // AES128 key-schedule
+//   aes_compute_ks(ks, key);
+
+//   seeded = true;
+//   return true;
+// }
+
+
+
+bool CryptoUtils::myprng_seed() {
+  debuglog("Attempting to seed PRNG...");
+  bool system_source_succeeded = false;
+  std::string dev_path; // 用于记录尝试的设备路径
 
 #if defined(__linux__)
-  std::string const dev = "/dev/urandom";
-  std::ifstream devrandom(dev);
+  dev_path = "/dev/urandom";
+  debuglog("Setting dev_path to: " + dev_path);
+  debuglog("Attempting to open " + dev_path + " for reading...");
+
+  std::ifstream devrandom(dev_path, std::ios::in | std::ios::binary);
+  debuglog("ifstream constructor completed");
+
+  // 检查文件是否成功打开
+  debuglog("Checking if " + dev_path + " is open...");
+  bool is_open = devrandom.is_open();
+  debuglog("is_open() result: " + std::string(is_open ? "true" : "false"));
+
+  if (!is_open) {
+    debuglog("Failed to open file, getting errno...");
+    int current_errno = errno;
+    debuglog("errno value: " + std::to_string(current_errno));
+    errs() << "CryptoUtils: Error - Failed to open " << dev_path
+           << ". errno: " << current_errno << " (" << strerror(current_errno)
+           << ")\n";
+  } else {
+    debuglog("File opened successfully, checking stream state...");
+    bool is_fail = devrandom.fail();
+    debuglog("fail() result: " + std::string(is_fail ? "true" : "false"));
+
+    if (is_fail) {
+      debuglog("Stream is in fail state, getting error details...");
+      int current_errno = errno;
+      debuglog("errno after fail check: " + std::to_string(current_errno));
+      bool is_good = devrandom.good();
+      bool is_bad = devrandom.bad();
+      bool is_eof = devrandom.eof();
+      debuglog(
+          "Stream states - good: " + std::string(is_good ? "true" : "false") +
+          ", bad: " + std::string(is_bad ? "true" : "false") +
+          ", fail: " + std::string(is_fail ? "true" : "false") +
+          ", eof: " + std::string(is_eof ? "true" : "false"));
+
+      errs()
+          << "CryptoUtils: Error - Stream state error after attempting to open "
+          << dev_path << ". errno: " << current_errno << " ("
+          << strerror(current_errno) << ")"
+          << ". Stream state (good/bad/fail/eof): " << is_good << "/" << is_bad
+          << "/" << is_fail << "/" << is_eof << "\n";
+
+      debuglog("Attempting to close stream...");
+      devrandom.close();
+      debuglog("Stream closed");
+    } else {
+      debuglog("Stream is good, attempting to read 16 bytes...");
+      devrandom.read(this->key, 16);
+      debuglog("Read operation completed");
+
+      debuglog("Getting byte count from gcount()...");
+      std::streamsize bytes_read = devrandom.gcount();
+      debuglog("Bytes read: " + std::to_string(bytes_read));
+
+      if (bytes_read == 16) {
+        debuglog("Successfully read 16 bytes");
+        system_source_succeeded = true;
+        debuglog("Setting system_source_succeeded to true");
+        DEBUG_WITH_TYPE("cryptoutils",
+                        dbgs() << "CryptoUtils: Seeded successfully from "
+                               << dev_path << "\n");
+      } else {
+        debuglog("Read count mismatch, getting stream state...");
+        int current_errno = errno;
+        bool is_good = devrandom.good();
+        bool is_bad = devrandom.bad();
+        bool is_fail = devrandom.fail();
+        bool is_eof = devrandom.eof();
+        debuglog("Post-read errno: " + std::to_string(current_errno));
+        debuglog("Post-read stream states - good: " +
+                 std::string(is_good ? "true" : "false") +
+                 ", bad: " + std::string(is_bad ? "true" : "false") +
+                 ", fail: " + std::string(is_fail ? "true" : "false") +
+                 ", eof: " + std::string(is_eof ? "true" : "false"));
+
+        errs() << "CryptoUtils: Warning - Failed to read 16 bytes from "
+               << dev_path << " (got " << bytes_read
+               << "). Stream state (good/bad/fail/eof): " << is_good << "/"
+               << is_bad << "/" << is_fail << "/" << is_eof
+               << ". errno after read: " << current_errno << " ("
+               << strerror(current_errno) << ")\n";
+      }
+      debuglog("Attempting to close stream...");
+      devrandom.close();
+      debuglog("Stream closed");
+    }
+  }
 #elif defined(_WIN64) || defined(_WIN32)
-  std::string const dev = "CryptGenRandom";
-  WinDevRandom devrandom;
+  dev_path = "CryptGenRandom";
+  debuglog("Setting dev_path to: " + dev_path);
+  debuglog("Creating WinDevRandom instance...");
+
+  WinDevRandom devrandom; // Constructor attempts CryptAcquireContext
+  debuglog("WinDevRandom constructor completed");
+
+  debuglog("Checking if WinDevRandom is good...");
+  bool is_good = devrandom.good();
+  debuglog("good() result: " + std::string(is_good ? "true" : "false"));
+
+  if (is_good) {
+    debuglog("WinDevRandom is good, attempting to read 16 bytes...");
+    size_t bytes_read = devrandom.read(this->key, 16);
+    debuglog("Read operation completed, bytes_read: " +
+             std::to_string(bytes_read));
+
+    if (bytes_read == 16) {
+      debuglog("Successfully read 16 bytes from WinDevRandom");
+      system_source_succeeded = true;
+      debuglog("Setting system_source_succeeded to true");
+      DEBUG_WITH_TYPE("cryptoutils",
+                      dbgs() << "CryptoUtils: Seeded successfully from "
+                             << dev_path << "\n");
+    } else {
+      debuglog("WinDevRandom read failed");
+      // WinDevRandom::read 内部应该已经打印了 CryptGenRandom 的错误
+      errs() << "CryptoUtils: Warning - Failed to read 16 bytes using "
+             << dev_path << " (see previous GetLastError() output).\n";
+    }
+    debuglog("WinDevRandom will close on destruction");
+    // WinDevRandom closes on destruction
+  } else {
+    debuglog("WinDevRandom is not good, initialization failed");
+    // WinDevRandom constructor 内部应该已经打印了 CryptAcquireContext 的错误
+    errs() << "CryptoUtils: Warning - Failed to initialize " << dev_path
+           << " for seeding (see previous GetLastError() output).\n";
+  }
 #else
-  std::string const dev = "/dev/random";
-  std::ifstream devrandom(dev);
+  // Fallback for other/unknown systems, try /dev/random as a last resort for
+  // system entropy
+  dev_path = "/dev/random";
+  debuglog("Setting dev_path to: " + dev_path +
+           " (fallback for unknown system)");
+  debuglog("Attempting to open " + dev_path + " for reading...");
+
+  std::ifstream devrandom(dev_path, std::ios::in | std::ios::binary);
+  debuglog("ifstream constructor completed");
+
+  debuglog("Checking if " + dev_path + " is open...");
+  bool is_open = devrandom.is_open();
+  debuglog("is_open() result: " + std::string(is_open ? "true" : "false"));
+
+  if (!is_open) {
+    debuglog("Failed to open file, getting errno...");
+    int current_errno = errno;
+    debuglog("errno value: " + std::to_string(current_errno));
+    errs() << "CryptoUtils: Error - Failed to open " << dev_path
+           << ". errno: " << current_errno << " (" << strerror(current_errno)
+           << ")\n";
+  } else {
+    debuglog("File opened successfully, checking stream state...");
+    bool is_fail = devrandom.fail();
+    debuglog("fail() result: " + std::string(is_fail ? "true" : "false"));
+
+    if (is_fail) {
+      debuglog("Stream is in fail state, getting error details...");
+      int current_errno = errno;
+      debuglog("errno after fail check: " + std::to_string(current_errno));
+      bool is_good = devrandom.good();
+      bool is_bad = devrandom.bad();
+      bool is_eof = devrandom.eof();
+      debuglog(
+          "Stream states - good: " + std::string(is_good ? "true" : "false") +
+          ", bad: " + std::string(is_bad ? "true" : "false") +
+          ", fail: " + std::string(is_fail ? "true" : "false") +
+          ", eof: " + std::string(is_eof ? "true" : "false"));
+
+      errs()
+          << "CryptoUtils: Error - Stream state error after attempting to open "
+          << dev_path << ". errno: " << current_errno << " ("
+          << strerror(current_errno) << ")"
+          << ". Stream state (good/bad/fail/eof): " << is_good << "/" << is_bad
+          << "/" << is_fail << "/" << is_eof << "\n";
+
+      debuglog("Attempting to close stream...");
+      devrandom.close();
+      debuglog("Stream closed");
+    } else {
+      debuglog("Stream is good, attempting to read 16 bytes...");
+      devrandom.read(this->key, 16);
+      debuglog("Read operation completed");
+
+      debuglog("Getting byte count from gcount()...");
+      std::streamsize bytes_read = devrandom.gcount();
+      debuglog("Bytes read: " + std::to_string(bytes_read));
+
+      if (bytes_read == 16) {
+        debuglog("Successfully read 16 bytes");
+        system_source_succeeded = true;
+        debuglog("Setting system_source_succeeded to true");
+        DEBUG_WITH_TYPE("cryptoutils",
+                        dbgs() << "CryptoUtils: Seeded successfully from "
+                               << dev_path << "\n");
+      } else {
+        debuglog("Read count mismatch, getting stream state...");
+        int current_errno = errno;
+        bool is_good = devrandom.good();
+        bool is_bad = devrandom.bad();
+        bool is_fail = devrandom.fail();
+        bool is_eof = devrandom.eof();
+        debuglog("Post-read errno: " + std::to_string(current_errno));
+        debuglog("Post-read stream states - good: " +
+                 std::string(is_good ? "true" : "false") +
+                 ", bad: " + std::string(is_bad ? "true" : "false") +
+                 ", fail: " + std::string(is_fail ? "true" : "false") +
+                 ", eof: " + std::string(is_eof ? "true" : "false"));
+
+        errs() << "CryptoUtils: Warning - Failed to read 16 bytes from "
+               << dev_path << " (got " << bytes_read
+               << "). Stream state (good/bad/fail/eof): " << is_good << "/"
+               << is_bad << "/" << is_fail << "/" << is_eof
+               << ". errno after read: " << current_errno << " ("
+               << strerror(current_errno) << ")\n";
+      }
+      debuglog("Attempting to close stream...");
+      devrandom.close();
+      debuglog("Stream closed");
+    }
+  }
 #endif
 
-  if (!devrandom.good()) {
-    errs() << "Cannot open " << dev << "\n";
-    return false;
+  debuglog("Checking if system_source_succeeded: " +
+           std::string(system_source_succeeded ? "true" : "false"));
+  if (!system_source_succeeded) {
+    debuglog("System entropy source failed, attempting fallback...");
+    errs() << "CryptoUtils: Warning - System entropy source ("
+           << (dev_path.empty() ? "N/A" : dev_path)
+           << ") failed. Attempting fallback using std::random_device.\n";
+
+    debuglog("Entering try block for std::random_device fallback...");
+    try {
+      debuglog("Creating std::random_device instance...");
+      std::random_device rd;
+      debuglog("std::random_device created successfully");
+
+      debuglog("Getting entropy from random_device...");
+      double entropy = rd.entropy();
+      debuglog("Entropy value: " + std::to_string(entropy));
+      DEBUG_WITH_TYPE("cryptoutils",
+                      dbgs() << "CryptoUtils: std::random_device entropy: "
+                             << entropy << "\n");
+      if (entropy == 0) {
+        debuglog("Warning: entropy is 0");
+        errs() << "CryptoUtils: Note - std::random_device entropy is 0, may be "
+                  "using a pseudo-random engine as fallback source.\n";
+      }
+
+      debuglog("Getting random value from random_device...");
+      unsigned long seed_val_rd = rd(); // Potentially throws if rd fails
+      debuglog("Random device value: " + std::to_string(seed_val_rd));
+
+      debuglog("Getting current time for additional seed component...");
+      unsigned long seed_val_time =
+          std::chrono::high_resolution_clock::now().time_since_epoch().count();
+      debuglog("Time value: " + std::to_string(seed_val_time));
+
+      DEBUG_WITH_TYPE(
+          "cryptoutils",
+          dbgs() << "CryptoUtils: Fallback seed components: random_device_val="
+                 << seed_val_rd << ", time_val=" << seed_val_time << "\n");
+
+      debuglog("Creating seed_seq with values...");
+      std::seed_seq sseq{seed_val_rd, seed_val_time};
+      debuglog("seed_seq created successfully");
+
+      debuglog("Creating mt19937_64 generator with seed_seq...");
+      std::mt19937_64 gen(sseq);
+      debuglog("Generator created successfully");
+
+      debuglog("Creating uniform distribution for uint8_t...");
+      std::uniform_int_distribution<uint8_t> distrib(0, 255);
+      debuglog("Distribution created successfully");
+
+      debuglog("Starting to fill key array with random bytes...");
+      for (int i = 0; i < 16; ++i) {
+        debuglog("Generating byte " + std::to_string(i) + "/16...");
+        uint8_t random_byte = distrib(gen);
+        debuglog("Generated value: " + std::to_string(random_byte));
+        this->key[i] = static_cast<char>(random_byte);
+        debuglog("Stored byte " + std::to_string(i) + " in key array");
+      }
+      debuglog("Key array filled successfully");
+
+      DEBUG_WITH_TYPE("cryptoutils",
+                      dbgs() << "CryptoUtils: Successfully seeded using "
+                                "std::random_device fallback.\n");
+      system_source_succeeded = true; // Mark as succeeded via fallback
+      debuglog(
+          "Setting system_source_succeeded to true after fallback success");
+    } catch (const std::exception &e) {
+      debuglog("Exception caught in fallback seeding");
+      debuglog("Exception type: " + std::string(typeid(e).name()));
+      debuglog("Exception message: " + std::string(e.what()));
+      errs() << "CryptoUtils: CRITICAL - std::random_device fallback failed: "
+             << e.what() << ". Type: " << typeid(e).name()
+             << ". PRNG will remain unseeded.\n";
+      debuglog("Setting seeded to false due to exception");
+      this->seeded = false;
+      debuglog("Returning false due to fallback failure");
+      return false;
+    }
+    debuglog("Exited try-catch block for fallback seeding");
   }
 
-  devrandom.read(key, 16);
-  auto const gc = devrandom.gcount();
-  if (gc != 16) {
-    errs() << "Cannot read enough bytes got=" << gc << " want=16";
-    return false;
+  debuglog("Final check: system_source_succeeded = " +
+           std::string(system_source_succeeded ? "true" : "false"));
+  if (system_source_succeeded) {
+    debuglog("Seeding succeeded, proceeding with post-processing...");
+
+    debuglog("Clearing existing seed string...");
+    this->seed.clear();
+    debuglog("Seed string cleared");
+
+    debuglog("Converting key bytes to hexadecimal string...");
+    char hex_byte[3];
+    for (int i_key = 0; i_key < 16; ++i_key) {
+      debuglog("Converting byte " + std::to_string(i_key) + " to hex...");
+      int snprintf_result =
+          snprintf(hex_byte, sizeof(hex_byte), "%02x",
+                   static_cast<unsigned char>(this->key[i_key]));
+      debuglog("snprintf result: " + std::to_string(snprintf_result));
+      debuglog("Hex representation: " + std::string(hex_byte));
+      this->seed.append(hex_byte);
+      debuglog("Appended to seed string, current length: " +
+               std::to_string(this->seed.length()));
+    }
+    debuglog("Hex conversion completed");
+
+    DEBUG_WITH_TYPE("cryptoutils",
+                    dbgs() << "CryptoUtils: Internal string seed set to: "
+                           << this->seed << "\n");
+
+    debuglog("Initializing counter to zero...");
+    std::memset(this->ctr, 0, 16);
+    debuglog("Counter initialized");
+
+    debuglog("Computing AES key schedule...");
+    aes_compute_ks(this->ks, this->key);
+    debuglog("Key schedule computed");
+
+    debuglog("Populating random pool...");
+    populate_pool();
+    debuglog("Pool populated");
+
+    debuglog("Setting seeded flag to true...");
+    this->seeded = true;
+    debuglog("Seeded flag set");
+
+    DEBUG_WITH_TYPE(
+        "cryptoutils",
+        dbgs() << "CryptoUtils: PRNG fully seeded and pool populated.\n");
+    debuglog("Returning true - seeding successful");
+    return true;
   }
 
-  devrandom.close();
-  DEBUG_WITH_TYPE("cryptoutils",
-                  dbgs() << "cryptoutils seeded with " << dev << "\n");
-
-  std::memset(ctr, 0, 16);
-
-  // Once the seed is there, we compute the
-  // AES128 key-schedule
-  aes_compute_ks(ks, key);
-
-  seeded = true;
-  return true;
+  debuglog("All seeding attempts failed");
+  errs() << "CryptoUtils: CRITICAL - All seeding attempts (system and "
+            "fallback) failed. PRNG is unseeded.\n";
+  debuglog("Setting seeded to false");
+  this->seeded = false;
+  debuglog("Returning false - seeding failed");
+  return false;
 }
-
 void CryptoUtils::inc_ctr() {
   uint64_t iseed;
 
@@ -834,7 +1445,7 @@ char *CryptoUtils::get_seed() {
   }
 }
 
-void CryptoUtils::get_bytes(char *buffer, const int len) {
+/* void CryptoUtils::get_bytes(char *buffer, const int len) {
 
   int sofar = 0, available = 0;
 
@@ -847,7 +1458,7 @@ void CryptoUtils::get_bytes(char *buffer, const int len) {
 
     // If the PRNG is not seeded, it the very last time to do it !
     if (!seeded) {
-      prng_seed();
+      myprng_seed();
       populate_pool();
     }
 
@@ -867,6 +1478,65 @@ void CryptoUtils::get_bytes(char *buffer, const int len) {
       }
     } while (sofar < (len - 1));
   }
+} */
+
+void CryptoUtils::get_bytes(char *buffer, const int len) {
+
+  int sofar = 0, available = 0;
+
+  assert(buffer != NULL && "CryptoUtils::get_bytes buffer=NULL");
+  assert(len > 0 && "CryptoUtils::get_bytes len <= 0");
+
+  statsGetBytes++;
+
+  if (len > 0) {
+
+    // If the PRNG is not seeded, try to seed it.
+    // myprng_seed() now calls populate_pool() internally if successful.
+    if (!seeded) {
+      if (!myprng_seed()) {
+        // Seeding failed, cannot provide bytes.
+        // This case should be handled, e.g., by an error or ensuring buffer is
+        // not used. For now, we might return or fill with a known pattern,
+        // though ideally, seeding should not fail.
+        errs() << "FATAL: CryptoUtils::get_bytes - PRNG seeding failed. Cannot "
+                  "generate random bytes.\n";
+        // Depending on desired behavior, either abort, throw, or fill buffer
+        // with non-random data. For safety, let's fill with zeros if seeding
+        // fails and we must return.
+        memset(buffer, 0, len); // Or handle error more drastically
+        return;
+      }
+      // If myprng_seed() was successful, it already called populate_pool().
+    }
+
+    do {
+      // Check if the pool needs repopulating *before* trying to read from it.
+      // This also covers the initial case where idx is 0 and pool might be
+      // empty if not populated by constructor/initial myprng_seed call. With
+      // the fix to myprng_seed, the pool should be populated if seeded is true.
+      if (idx >= CryptoUtils_POOL_SIZE) { // Pool is exhausted
+        populate_pool();                  // Refill the pool
+      }
+
+      if (idx + (len - sofar) >= CryptoUtils_POOL_SIZE) {
+        // We don't have enough bytes ready in the pool for the *remaining*
+        // request, so let's use the available ones and repopulate for the next
+        // iteration if needed.
+        available = CryptoUtils_POOL_SIZE - idx;
+        memcpy(buffer + sofar, pool + idx, available);
+        idx += available; // Mark these bytes as used
+        sofar += available;
+        // If sofar < len, the loop will continue, and populate_pool() will be
+        // called at the start of the next iteration if idx >= POOL_SIZE
+      } else {
+        memcpy(buffer + sofar, pool + idx, len - sofar);
+        idx += len - sofar;
+        // This will trigger a loop exit
+        sofar = len;
+      }
+    } while (sofar < len); // Loop until all requested bytes are copied
+  }
 }
 
 uint8_t CryptoUtils::get_uint8_t() {
@@ -879,9 +1549,7 @@ uint8_t CryptoUtils::get_uint8_t() {
   return (uint8_t)ret;
 }
 
-uint16_t CryptoUtils::get_uint16_t() { 
-  return (uint16_t)get_uint64_t(); 
-}
+uint16_t CryptoUtils::get_uint16_t() { return (uint16_t)get_uint64_t(); }
 
 char CryptoUtils::get_char() {
   char ret;

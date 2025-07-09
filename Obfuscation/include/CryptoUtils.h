@@ -13,6 +13,9 @@
 // Created on: 22 juin 2012
 // Author(s): jrinaldini, pjunod
 //===----------------------------------------------------------------------===//
+#ifndef _CRYPTO_UTILS_H_
+#define _CRYPTO_UTILS_H_
+
 #ifndef _OBFUSCATION_CRYPTUTILS_H
 #define _OBFUSCATION_CRYPTUTILS_H
 
@@ -94,11 +97,13 @@ class CryptoUtils {
 public:
   CryptoUtils();
   ~CryptoUtils();
+  CryptoUtils(const CryptoUtils &other);
+  CryptoUtils &operator=(const CryptoUtils &other);
 
   char *get_seed();
   void get_bytes(char *buffer, const int len);
   char get_char();
-  bool prng_seed(std::string const &seed);
+  bool myprng_seed(std::string const &seed);
 
   // Returns a uniformly distributed 8-bit value
   uint8_t get_uint8_t();
@@ -133,7 +138,7 @@ private:
 
   void aes_compute_ks(uint32_t *ks, const char *k);
   void aes_encrypt(char *out, const char *in, const uint32_t *ks);
-  bool prng_seed();
+  bool myprng_seed();
   void inc_ctr();
   void populate_pool();
   int sha256_done(sha256_state *md, unsigned char *out);
@@ -143,5 +148,7 @@ private:
                      unsigned long inlen);
 };
 } // namespace llvm
+
+#endif
 
 #endif

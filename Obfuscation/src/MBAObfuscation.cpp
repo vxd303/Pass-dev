@@ -11,14 +11,14 @@ using namespace llvm;
 using std::vector;
 
 static cl::opt<int>
-    ObfuTimes("mba-times", cl::init(1),
+    ObfuTimes("mmmba-times", cl::init(1),
               cl::desc("Run MBAObfuscation pass <mba-times> time(s)"));
 static cl::opt<int>
-    ObfuProb("mba-prob", cl::init(40),
+    ObfuProb("mmmba-prob", cl::init(40),
              cl::desc("<mba-prob> percent chance to perform obfuscation for "
                       "each binary operation."));
 static cl::opt<int>
-    TermsNumber("linear-mba-terms", cl::init(10),
+    TermsNumber("mmlinear-mba-terms", cl::init(10),
                 cl::desc("Choose <linear-mba-terms> boolean exprs to construct "
                          "the linear MBA expr."));
 
@@ -147,3 +147,19 @@ void MBAObfuscation::DoMBAObfuscation(Function &F){
 MBAObfuscation *llvm::createMBA(bool flag) {
     return new MBAObfuscation(flag);
 }
+
+
+MBAObfuscation llvm::createMBAwithoutprt(bool flag) {
+    return  MBAObfuscation(flag);
+}
+
+PreservedAnalyses MBAObfuscation::runOnModule(Module &M, ModuleAnalysisManager &AM) {
+    for (Function &F : M) {
+        if (toObfuscate(flag, &F, "mba")) {
+            DoMBAObfuscation(F);
+        }
+    }
+    return PreservedAnalyses::none();
+}
+
+

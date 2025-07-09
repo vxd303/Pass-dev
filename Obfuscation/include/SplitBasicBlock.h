@@ -29,5 +29,6 @@ namespace llvm{ // 基本块分割
             static bool isRequired() { return true; } // 直接返回true即可
     };
     SplitBasicBlockPass *createSplitBasicBlock(bool flag); // 创建基本块分割
+    SplitBasicBlockPass createSplitBasicBlockWithOutPtr(bool flag);
 }
 #endif // LLVM_SPLIT_BASIC_BLOCK_H

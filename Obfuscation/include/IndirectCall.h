@@ -34,4 +34,5 @@ namespace llvm{
             static bool isRequired() { return true; }
     };
     IndirectCallPass *createIndirectCall(bool flag);
+    IndirectCallPass createIndirectCallWithOutPtr(bool flag);
 }

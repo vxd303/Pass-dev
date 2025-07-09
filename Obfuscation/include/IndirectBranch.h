@@ -32,5 +32,6 @@ namespace llvm{ // 间接跳转
             static bool isRequired() { return true; } // 直接返回true即可
     };
     IndirectBranchPass *createIndirectBranch(bool flag); // 创建间接跳转
+    IndirectBranchPass createIndirectBranchWithOutPtr(bool flag);
 }
 #endif // LLVM_INDIRECTBRANCH_H

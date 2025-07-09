@@ -25,7 +25,7 @@ using std::vector;
 STATISTIC(Split, "Basicblock splitted"); // 宏定义
 
 // 可选的参数，指定一个基本块会被分裂成几个基本块，默认值为 3
-static cl::opt<int> SplitNum("split_num", cl::init(3), cl::desc("Split <split_num> time(s) each BB")); 
+static cl::opt<int> SplitNum("mmsplit_num", cl::init(3), cl::desc("Split <split_num> time(s) each BB")); 
 // 貌似NEW PM暂时不支持这种传递
 
 /**
@@ -140,4 +140,14 @@ void SplitBasicBlockPass::shuffle(std::vector<int> &vec){
  */
 SplitBasicBlockPass *llvm::createSplitBasicBlock(bool flag){
     return new SplitBasicBlockPass(flag);
+}
+
+/**
+ * @brief 便于调用基本块分割
+ *
+ * @param flag
+ * @return FunctionPass
+ */
+SplitBasicBlockPass llvm::createSplitBasicBlockWithOutPtr(bool flag){
+    return  SplitBasicBlockPass(flag);
 }
