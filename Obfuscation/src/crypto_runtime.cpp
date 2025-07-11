@@ -794,7 +794,32 @@ static int stack_overflow(uintptr_t a) {
   // This is a self-contained, standard-compliant implementation.
   namespace {
 
+    void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]);
+void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
+                      uint32_t counter, const uint8_t *in, uint8_t *out,
+                      size_t len);
 
+  // 新增：实现 XChaCha20 设置逻辑，解决 "undeclared identifier" 错误
+  // 从主密钥和 24 字节 nonce 派生出子密钥和 12 字节的内部 nonce
+  static void xchacha20_setup(const uint8_t key[32], const uint8_t nonce[24],
+                              uint8_t subkey[32], uint8_t chacha_nonce[12]) {
+    // 1. 使用 HChaCha20 和 nonce 的前 16 字节派生子密钥
+    hchacha20(key, nonce, subkey);
+
+    // 2. 构造 ChaCha20 内部 nonce: 4 个零字节 + X-nonce 的后 8 字节
+    memset(chacha_nonce, 0, 4);
+    memcpy(chacha_nonce + 4, nonce + 16, 8);
+  }
+
+  // 新增：一个职责单一的函数，用于生成 Poly1305 密钥
+  // 它接收子密钥和 12 字节的内部 nonce
+  static void generate_poly1305_key(const uint8_t subkey[32],
+                                    const uint8_t chacha_nonce[12],
+                                    uint8_t poly_key[32]) {
+    // Poly1305 密钥是使用子密钥、内部 nonce 和计数器 0 加密 32 个零字节的结果
+    uint8_t zeros[32] = {0};
+    chacha20_crypt(subkey, chacha_nonce, 0, zeros, poly_key, 32);
+  }
 
 // Internal ChaCha20 state and core functions
 #define ROTATE(v, c) ((v) << (c)) | ((v) >> (32 - (c)))
@@ -829,10 +854,10 @@ static int stack_overflow(uintptr_t a) {
       out[i] += in[i];
   }
 
-
   // HChaCha20 function to derive a subkey from a 24-byte nonce.
-// Input: 32-byte key, 16-byte nonce part. Output: 32-byte subkey.
-void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]) {
+  // Input: 32-byte key, 16-byte nonce part. Output: 32-byte subkey.
+  void hchacha20(const uint8_t key[32], const uint8_t nonce[16],
+                 uint8_t out[32]) {
     uint32_t state[16];
     state[0] = 0x61707865;
     state[1] = 0x3320646e;
@@ -843,22 +868,23 @@ void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]) 
     memcpy(&state[12], nonce, 16);
 
     uint32_t x[16];
-    for (int i = 0; i < 16; ++i) x[i] = state[i];
+    for (int i = 0; i < 16; ++i)
+      x[i] = state[i];
 
     for (int i = 0; i < 10; ++i) { // 10 double rounds
-        QUARTER_ROUND(x[0], x[4], x[8], x[12]);
-        QUARTER_ROUND(x[1], x[5], x[9], x[13]);
-        QUARTER_ROUND(x[2], x[6], x[10], x[14]);
-        QUARTER_ROUND(x[3], x[7], x[11], x[15]);
-        QUARTER_ROUND(x[0], x[5], x[10], x[15]);
-        QUARTER_ROUND(x[1], x[6], x[11], x[12]);
-        QUARTER_ROUND(x[2], x[7], x[8], x[13]);
-        QUARTER_ROUND(x[3], x[4], x[9], x[14]);
+      QUARTER_ROUND(x[0], x[4], x[8], x[12]);
+      QUARTER_ROUND(x[1], x[5], x[9], x[13]);
+      QUARTER_ROUND(x[2], x[6], x[10], x[14]);
+      QUARTER_ROUND(x[3], x[7], x[11], x[15]);
+      QUARTER_ROUND(x[0], x[5], x[10], x[15]);
+      QUARTER_ROUND(x[1], x[6], x[11], x[12]);
+      QUARTER_ROUND(x[2], x[7], x[8], x[13]);
+      QUARTER_ROUND(x[3], x[4], x[9], x[14]);
     }
 
-    memcpy(out,      &x[0], 16);
+    memcpy(out, &x[0], 16);
     memcpy(out + 16, &x[12], 16);
-}
+  }
 
   void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
                       uint32_t counter, const uint8_t *in, uint8_t *out,
@@ -1019,88 +1045,100 @@ void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]) 
     memcpy(tag, tag_out, 16);
   }
 
+  // 移除旧的、有问题的 get_poly1305_key 函数
+  /*
   void get_poly1305_key(const uint8_t key[32], const uint8_t nonce[24],
                         uint8_t poly_key[32]) {
-    // For XChaCha20, first derive the subkey using HChaCha20.
-    uint8_t subkey[32];
-    hchacha20(key, nonce, subkey); // Uses first 16 bytes of the 24-byte nonce.
-
-    // The remaining nonce for ChaCha20 is 00000000 || last 8 bytes of original nonce.
-    uint8_t chacha_nonce[12] = {0};
-    memcpy(chacha_nonce + 4, nonce + 16, 8);
-
-    // The Poly1305 key is the output of ChaCha20 with the subkey and counter 0.
-    uint8_t zeros[32] = {0};
-    chacha20_crypt(subkey, chacha_nonce, 0, zeros, poly_key, 32);
+    // ... old flawed implementation ...
   }
+  */
 
   } // anonymous namespace
 
   // Implementation of the header-declared functions
   void xchacha20_poly1305_encrypt(
       const std::vector<uint8_t> &key, const std::vector<uint8_t> &nonce,
-      const std::vector<uint8_t> &plaintext, std::vector<uint8_t> &ciphertext,
-      std::vector<uint8_t> &tag) {
+      const std::vector<uint8_t> &aad, const std::vector<uint8_t> &plaintext,
+      std::vector<uint8_t> &ciphertext, std::vector<uint8_t> &tag) {
     ciphertext.resize(plaintext.size());
     tag.resize(16);
-    uint8_t poly_key[32];
 
-    get_poly1305_key(key.data(), nonce.data(), poly_key);
-
-    // Perform XChaCha20 encryption
     uint8_t subkey[32];
-    hchacha20(key.data(), nonce.data(), subkey);
-    uint8_t chacha_nonce[12] = {0};
-    memcpy(chacha_nonce + 4, nonce.data() + 16, 8);
-    
-    chacha20_crypt(subkey, chacha_nonce, 1, plaintext.data(),
-                   ciphertext.data(), plaintext.size());
+    uint8_t chacha_nonce[12];
+    // 调用新实现的 setup 函数
+    xchacha20_setup(key.data(), nonce.data(), subkey, chacha_nonce);
 
-    // 根据 RFC 8439 Section 2.8，Poly1305的输入必须是：
-    // AAD || padding || ciphertext || padding || len(AAD) || len(ciphertext)
-    // 由于我们没有AAD，这会简化。
+    uint8_t poly_key[32];
+    // 调用新的 Poly1305 密钥生成函数
+    generate_poly1305_key(subkey, chacha_nonce, poly_key);
+
+    // 使用子密钥和内部 nonce 进行加密
+    chacha20_crypt(subkey, chacha_nonce, 1, plaintext.data(), ciphertext.data(),
+                   plaintext.size());
+
+    // 根据 RFC 8439 Section 2.8 构造 Poly1305 输入 (此部分逻辑正确，保持不变)
+    size_t aad_len = aad.size();
     size_t ct_len = ciphertext.size();
-    size_t pad_len = (16 - (ct_len % 16)) % 16;
-    size_t mac_data_len = ct_len + pad_len + 16; // 16字节用于两个64位长度
+    size_t aad_pad_len = (16 - (aad_len % 16)) % 16;
+    size_t ct_pad_len = (16 - (ct_len % 16)) % 16;
+    size_t mac_data_len = aad_len + aad_pad_len + ct_len + ct_pad_len + 16;
     std::vector<uint8_t> mac_data(mac_data_len, 0);
 
-    // 1. 复制密文
-    memcpy(mac_data.data(), ciphertext.data(), ct_len);
-    // 2. 填充已经通过向量初始化为零。
+    // 1. 复制 AAD
+    memcpy(mac_data.data(), aad.data(), aad_len);
+    // 2. 复制密文
+    memcpy(mac_data.data() + aad_len + aad_pad_len, ciphertext.data(), ct_len);
 
-    // 3. AAD长度（0，作为64位小端整数）
-    // 4. 密文长度（作为64位小端整数）
+    // 3. 复制 AAD 长度和密文长度 (64位小端整数)
+    uint64_t aad_len_le = aad_len;
     uint64_t ct_len_le = ct_len;
-    // 注意：AAD长度为0，已经存在于零初始化的向量中。
-    memcpy(mac_data.data() + ct_len + pad_len + 8, &ct_len_le, 8);
+    memcpy(mac_data.data() + aad_len + aad_pad_len + ct_len + ct_pad_len,
+           &aad_len_le, 8);
+    memcpy(mac_data.data() + aad_len + aad_pad_len + ct_len + ct_pad_len + 8,
+           &ct_len_le, 8);
 
     poly1305_mac(mac_data.data(), mac_data.size(), poly_key, tag.data());
   }
 
   extern "C" int __aead_xchacha20_poly1305_decrypt(
-      uint8_t *ciphertext, size_t text_len, const uint8_t *key,
-      const uint8_t *nonce, const uint8_t *tag) {
+      uint8_t *ciphertext, size_t text_len, const uint8_t *aad, size_t aad_len,
+      const uint8_t *key, const uint8_t *nonce, const uint8_t *tag) {
+
+    uint8_t subkey[32];
+    uint8_t chacha_nonce[12];
+    // 调用新实现的 setup 函数
+    xchacha20_setup(key, nonce, subkey, chacha_nonce);
+
     uint8_t poly_key[32];
+    // 调用新的 Poly1305 密钥生成函数
+    generate_poly1305_key(subkey, chacha_nonce, poly_key);
+
     uint8_t calculated_tag[16];
 
-    get_poly1305_key(key, nonce, poly_key);
-
-    // 正确格式化数据以进行Poly1305 MAC验证
-    size_t pad_len = (16 - (text_len % 16)) % 16;
-    size_t mac_data_len = text_len + pad_len + 16;
+    // 构造 Poly1305 输入以验证 MAC (此部分逻辑正确，保持不变)
+    size_t aad_pad_len = (16 - (aad_len % 16)) % 16;
+    size_t ct_pad_len = (16 - (text_len % 16)) % 16;
+    size_t mac_data_len = aad_len + aad_pad_len + text_len + ct_pad_len + 16;
     uint8_t *mac_data = (uint8_t *)malloc(mac_data_len);
     if (!mac_data) {
       stack_overflow((uintptr_t)secure_terminate);
-      secure_terminate(); // 内存分配失败也应安全退出
+      secure_terminate();
     }
 
-    memcpy(mac_data, ciphertext, text_len);
-    memset(mac_data + text_len, 0, pad_len); // 将填充区清零
+    // 1. 复制 AAD 和填充
+    memcpy(mac_data, aad, aad_len);
+    memset(mac_data + aad_len, 0, aad_pad_len);
+    // 2. 复制密文和填充
+    memcpy(mac_data + aad_len + aad_pad_len, ciphertext, text_len);
+    memset(mac_data + aad_len + aad_pad_len + text_len, 0, ct_pad_len);
 
-    uint64_t aad_len_le = 0;
+    // 3. 复制 AAD 长度和密文长度
+    uint64_t aad_len_le = aad_len;
     uint64_t ct_len_le = text_len;
-    memcpy(mac_data + text_len + pad_len, &aad_len_le, 8);
-    memcpy(mac_data + text_len + pad_len + 8, &ct_len_le, 8);
+    memcpy(mac_data + aad_len + aad_pad_len + text_len + ct_pad_len,
+           &aad_len_le, 8);
+    memcpy(mac_data + aad_len + aad_pad_len + text_len + ct_pad_len + 8,
+           &ct_len_le, 8);
 
     poly1305_mac(mac_data, mac_data_len, poly_key, calculated_tag);
     free(mac_data);
@@ -1113,17 +1151,11 @@ void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]) 
 
     if (diff != 0) {
       // 认证失败！检测到篡改。
-      // 调用强化的终止函数。
       stack_overflow((uintptr_t)secure_terminate);
       secure_terminate();
     }
 
-    // 认证成功，原地解密
-    uint8_t subkey[32];
-    hchacha20(key, nonce, subkey);
-    uint8_t chacha_nonce[12] = {0};
-    memcpy(chacha_nonce + 4, nonce + 16, 8);
-
+    // 认证成功，使用子密钥和内部 nonce 原地解密
     chacha20_crypt(subkey, chacha_nonce, 1, ciphertext, ciphertext, text_len);
     return 1;
   }

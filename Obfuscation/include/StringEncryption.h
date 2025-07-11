@@ -27,10 +27,10 @@ private:
     bool flag;
 
     // 用于在模块中插入解密逻辑的辅助函数
-    void insertDecryptionCtor(Module &M, GlobalVariable *EncryptedGV, 
-                              StructType *EncryptedStructTy,
-                              const std::vector<uint8_t> &key, 
-                              const std::vector<uint8_t> &nonce);
+    void insertDecryptionCtor(
+    Module &M, GlobalVariable *EncryptedGV, StructType *EncryptedStructTy,
+    const std::vector<uint8_t> &key, const std::vector<uint8_t> &nonce,
+    const std::vector<uint8_t> &aad);
 };
 
 // 用于创建 Pass 实例的工厂函数
