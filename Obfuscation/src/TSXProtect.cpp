@@ -1,3 +1,4 @@
+// 这个PASS 通常没有什么作用因为大多数的CPU都不支持RTM
 #include "TSXProtect.h"
 #include "Utils.h" // 假设 toObfuscate 在此定义
 
@@ -16,6 +17,8 @@
 #include "llvm/Analysis/TargetTransformInfo.h" // 新增
 // #include "llvm/Target/X86/X86Subtarget.h"
 #include "llvm/Target/TargetMachine.h" // 新增
+#include "llvm/Support/Path.h" // 新增
+#include "llvm/IR/DebugInfo.h" // 新增
 
 // 新增：用于链接运行时和读取位码的头文件
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -55,14 +58,54 @@ constexpr int XBEGIN_STARTED = -1;
 // 将预编译的运行时模块链接到当前模块中。
 // 此函数借鉴自 StringEncryption.cpp
 static void linkRuntime(Module &M) {
-  // 预编译的运行时位码文件路径。
   debugprint("Linking TSXProtect runtime module...");
-  std::string runtimePath = "crypto_runtime.bc";
+  SmallString<256> primaryPath;
+  std::string homePathDesc;
 
-  auto bufferOrErr = MemoryBuffer::getFile(runtimePath);
-  if (std::error_code ec = bufferOrErr.getError()) {
-    errs() << "TSXProtect Error: Could not open runtime bitcode file '"
-           << runtimePath << "': " << ec.message() << "\n";
+#ifdef _WIN32
+  const char *homeEnv = getenv("USERPROFILE");
+  if (homeEnv) {
+    primaryPath.assign(homeEnv);
+    sys::path::append(primaryPath, ".ollvm", "crypto_runtime.bc");
+    homePathDesc = "%USERPROFILE%\\.ollvm";
+  }
+#else
+  const char *homeEnv = getenv("HOME");
+  if (homeEnv) {
+    primaryPath.assign(homeEnv);
+    sys::path::append(primaryPath, ".ollvm", "crypto_runtime.bc");
+    homePathDesc = "$HOME/.ollvm";
+  }
+#endif
+
+  StringRef secondaryPath = "crypto_runtime.bc";
+  
+  Expected<std::unique_ptr<MemoryBuffer>> bufferOrErr =
+      errorCodeToError(std::make_error_code(std::errc::no_such_file_or_directory));
+
+  // 1. 尝试从主路径加载
+  if (!primaryPath.empty()) {
+    if (auto primaryBuffer = MemoryBuffer::getFile(primaryPath)) {
+      bufferOrErr = std::move(*primaryBuffer);
+    }
+  }
+
+  // 2. 如果主路径失败, 尝试从次路径加载
+  if (!bufferOrErr) {
+    if (auto secondaryBuffer = MemoryBuffer::getFile(secondaryPath)) {
+      bufferOrErr = std::move(*secondaryBuffer);
+    }
+  }
+
+  // 3. 如果两个路径都失败，则报错并退出
+  if (!bufferOrErr) {
+    consumeError(bufferOrErr.takeError()); // 清除错误以打印自定义消息
+    errs() << "TSXProtect Error: 'crypto_runtime.bc' not found.\n";
+    errs() << "Please compile crypto_runtime.cpp to LLVM bitcode and place it in one of the following locations:\n";
+    if (!homePathDesc.empty()) {
+      errs() << "  1. " << homePathDesc << " (preferred)\n";
+    }
+    errs() << "  2. The current working directory.\n";
     return;
   }
 
@@ -76,6 +119,19 @@ static void linkRuntime(Module &M) {
     return;
   }
   std::unique_ptr<Module> runtimeModule = std::move(runtimeModuleOrErr.get());
+
+  // 剥离调试信息以减小最终二进制文件大小
+  StripDebugInfo(*runtimeModule);
+
+  // 将所有非导出符号（除了我们需要的API函数）的链接属性设为 internal
+  // 这样做可以帮助优化器移除未使用的函数
+  for (Function &F : *runtimeModule) {
+    if (F.getName() != "__tsx_tamper_handler" &&
+        F.getName() != "__aead_xchacha20_poly1305_decrypt" &&
+        !F.isDeclaration()) {
+      F.setLinkage(GlobalValue::InternalLinkage);
+    }
+  }
 
   Linker linker(M);
   if (linker.linkInModule(std::move(runtimeModule))) {
@@ -188,8 +244,7 @@ PreservedAnalyses TSXProtectPass::run(Function &F,
       // 放弃对该函数的混淆，因为依赖项缺失
       return PreservedAnalyses::all();
     } */
-    debugprint(
-        "Successfully verified '__tsx_tamper_handler' presence after linking.");
+
   }
 
   errs() << "TSXProtect: Applying transaction protection to function @"

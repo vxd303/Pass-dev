@@ -12,6 +12,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
+#include "llvm/Support/Path.h" // 新增
 
 // 新增：用于链接运行时和读取位码的头文件
 #include "llvm/Bitcode/BitcodeReader.h"
@@ -20,9 +21,13 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/IR/DebugInfo.h"
 
+#include <llvm/ADT/SmallString.h>
 #include <random> // For std::random_device, std::mt19937
 #include <string>
 #include <vector>
+#include <cstdlib> // 新增
+#include <random> // For std::random_device, std::mt19937
+
 
 #define DEBUG_TYPE "strenc"
 
@@ -63,12 +68,56 @@ static std::string genCtorName(GlobalVariable *GV) {
 
 // 将预编译的加密运行时模块链接到当前模块中。
 static void linkRuntime(Module &M) {
-  std::string runtimePath = "crypto_runtime.bc";
+  SmallString<256> primaryPath;
+  std::string homePathDesc;
 
-  auto bufferOrErr = MemoryBuffer::getFile(runtimePath);
-  if (std::error_code ec = bufferOrErr.getError()) {
-    errs() << "Error: Could not open runtime bitcode file '" << runtimePath
-           << "': " << ec.message() << "\n";
+#ifdef _WIN32
+  const char *homeEnv = getenv("USERPROFILE");
+  if (homeEnv) {
+    primaryPath.assign(homeEnv);
+    sys::path::append(primaryPath, ".ollvm", "crypto_runtime.bc");
+    homePathDesc = "%USERPROFILE%\\.ollvm";
+  }
+#else
+  const char *homeEnv = getenv("HOME");
+  if (homeEnv) {
+    primaryPath.assign(homeEnv);
+    sys::path::append(primaryPath, ".ollvm", "crypto_runtime.bc");
+    homePathDesc = "$HOME/.ollvm";
+  }
+#endif
+
+  StringRef secondaryPath = "crypto_runtime.bc";
+  
+  // 此变量将持有最终结果。先用一个通用错误来初始化。
+  Expected<std::unique_ptr<MemoryBuffer>> bufferOrErr =
+      errorCodeToError(std::make_error_code(std::errc::no_such_file_or_directory));
+
+  // 1. 尝试从主路径加载
+  if (!primaryPath.empty()) {
+    // MemoryBuffer::getFile 返回 ErrorOr<...>, 它可以在if语句中被检查。
+    // 如果成功，我们将持有的 buffer 移动到我们的 Expected 变量中。
+    if (auto primaryBuffer = MemoryBuffer::getFile(primaryPath)) {
+      bufferOrErr = std::move(*primaryBuffer);
+    }
+  }
+
+  // 2. 如果主路径失败 (即 bufferOrErr 仍持有错误), 尝试从次路径加载
+  if (!bufferOrErr) {
+    if (auto secondaryBuffer = MemoryBuffer::getFile(secondaryPath)) {
+      bufferOrErr = std::move(*secondaryBuffer);
+    }
+  }
+
+  // 3. 如果两个路径都失败，则报错并退出
+  if (!bufferOrErr) {
+    consumeError(bufferOrErr.takeError()); // 清除错误以打印自定义消息
+    errs() << "Error: 'crypto_runtime.bc' not found.\n";
+    errs() << "Please compile crypto_runtime.cpp to LLVM bitcode and place it in one of the following locations:\n";
+    if (!homePathDesc.empty()) {
+      errs() << "  1. " << homePathDesc << " (preferred)\n";
+    }
+    errs() << "  2. The current working directory.(clang working directory)\n";
     return;
   }
 
@@ -89,6 +138,7 @@ static void linkRuntime(Module &M) {
   // 将所有非导出符号（除了我们需要的解密函数）的链接属性设为 internal
   for (Function &F : *runtimeModule) {
     if (F.getName() != "__aead_xchacha20_poly1305_decrypt" &&
+        F.getName() != "__tsx_tamper_handler" && // 新增：同时保留TSX处理函数
         !F.isDeclaration()) {
       F.setLinkage(GlobalValue::InternalLinkage);
     }
