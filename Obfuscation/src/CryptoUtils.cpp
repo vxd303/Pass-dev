@@ -1356,10 +1356,10 @@ bool CryptoUtils::myprng_seed() {
           "Setting system_source_succeeded to true after fallback success");
     } catch (const std::exception &e) {
       debuglog("Exception caught in fallback seeding");
-      debuglog("Exception type: " + std::string(typeid(e).name()));
+      //debuglog("Exception type: " + std::string(typeid(e).name()));
       debuglog("Exception message: " + std::string(e.what()));
       errs() << "CryptoUtils: CRITICAL - std::random_device fallback failed: "
-             << e.what() << ". Type: " << typeid(e).name()
+             << e.what() << ". Type: " //<< typeid(e).name()
              << ". PRNG will remain unseeded.\n";
       debuglog("Setting seeded to false due to exception");
       this->seeded = false;
