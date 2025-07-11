@@ -794,6 +794,8 @@ static int stack_overflow(uintptr_t a) {
   // This is a self-contained, standard-compliant implementation.
   namespace {
 
+
+
 // Internal ChaCha20 state and core functions
 #define ROTATE(v, c) ((v) << (c)) | ((v) >> (32 - (c)))
 #define QUARTER_ROUND(a, b, c, d)                                              \
@@ -826,6 +828,37 @@ static int stack_overflow(uintptr_t a) {
     for (int i = 0; i < 16; ++i)
       out[i] += in[i];
   }
+
+
+  // HChaCha20 function to derive a subkey from a 24-byte nonce.
+// Input: 32-byte key, 16-byte nonce part. Output: 32-byte subkey.
+void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]) {
+    uint32_t state[16];
+    state[0] = 0x61707865;
+    state[1] = 0x3320646e;
+    state[2] = 0x79622d32;
+    state[3] = 0x6b206574;
+
+    memcpy(&state[4], key, 32);
+    memcpy(&state[12], nonce, 16);
+
+    uint32_t x[16];
+    for (int i = 0; i < 16; ++i) x[i] = state[i];
+
+    for (int i = 0; i < 10; ++i) { // 10 double rounds
+        QUARTER_ROUND(x[0], x[4], x[8], x[12]);
+        QUARTER_ROUND(x[1], x[5], x[9], x[13]);
+        QUARTER_ROUND(x[2], x[6], x[10], x[14]);
+        QUARTER_ROUND(x[3], x[7], x[11], x[15]);
+        QUARTER_ROUND(x[0], x[5], x[10], x[15]);
+        QUARTER_ROUND(x[1], x[6], x[11], x[12]);
+        QUARTER_ROUND(x[2], x[7], x[8], x[13]);
+        QUARTER_ROUND(x[3], x[4], x[9], x[14]);
+    }
+
+    memcpy(out,      &x[0], 16);
+    memcpy(out + 16, &x[12], 16);
+}
 
   void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
                       uint32_t counter, const uint8_t *in, uint8_t *out,
@@ -986,19 +1019,25 @@ static int stack_overflow(uintptr_t a) {
     memcpy(tag, tag_out, 16);
   }
 
-  void get_poly1305_key(const uint8_t key[32], const uint8_t nonce[12],
+  void get_poly1305_key(const uint8_t key[32], const uint8_t nonce[24],
                         uint8_t poly_key[32]) {
-    // 根据 RFC
-    // 8439，Poly1305密钥是ChaCha20在计数器为0时生成的密钥流的前32字节。
-    // 我们通过加密一个全零的块来获得它。
+    // For XChaCha20, first derive the subkey using HChaCha20.
+    uint8_t subkey[32];
+    hchacha20(key, nonce, subkey); // Uses first 16 bytes of the 24-byte nonce.
+
+    // The remaining nonce for ChaCha20 is 00000000 || last 8 bytes of original nonce.
+    uint8_t chacha_nonce[12] = {0};
+    memcpy(chacha_nonce + 4, nonce + 16, 8);
+
+    // The Poly1305 key is the output of ChaCha20 with the subkey and counter 0.
     uint8_t zeros[32] = {0};
-    chacha20_crypt(key, nonce, 0, zeros, poly_key, 32);
+    chacha20_crypt(subkey, chacha_nonce, 0, zeros, poly_key, 32);
   }
 
   } // anonymous namespace
 
   // Implementation of the header-declared functions
-  void chacha20_poly1305_encrypt(
+  void xchacha20_poly1305_encrypt(
       const std::vector<uint8_t> &key, const std::vector<uint8_t> &nonce,
       const std::vector<uint8_t> &plaintext, std::vector<uint8_t> &ciphertext,
       std::vector<uint8_t> &tag) {
@@ -1007,7 +1046,14 @@ static int stack_overflow(uintptr_t a) {
     uint8_t poly_key[32];
 
     get_poly1305_key(key.data(), nonce.data(), poly_key);
-    chacha20_crypt(key.data(), nonce.data(), 1, plaintext.data(),
+
+    // Perform XChaCha20 encryption
+    uint8_t subkey[32];
+    hchacha20(key.data(), nonce.data(), subkey);
+    uint8_t chacha_nonce[12] = {0};
+    memcpy(chacha_nonce + 4, nonce.data() + 16, 8);
+    
+    chacha20_crypt(subkey, chacha_nonce, 1, plaintext.data(),
                    ciphertext.data(), plaintext.size());
 
     // 根据 RFC 8439 Section 2.8，Poly1305的输入必须是：
@@ -1031,7 +1077,7 @@ static int stack_overflow(uintptr_t a) {
     poly1305_mac(mac_data.data(), mac_data.size(), poly_key, tag.data());
   }
 
-  extern "C" int __aead_chacha20_poly1305_decrypt(
+  extern "C" int __aead_xchacha20_poly1305_decrypt(
       uint8_t *ciphertext, size_t text_len, const uint8_t *key,
       const uint8_t *nonce, const uint8_t *tag) {
     uint8_t poly_key[32];
@@ -1073,7 +1119,12 @@ static int stack_overflow(uintptr_t a) {
     }
 
     // 认证成功，原地解密
-    chacha20_crypt(key, nonce, 1, ciphertext, ciphertext, text_len);
+    uint8_t subkey[32];
+    hchacha20(key, nonce, subkey);
+    uint8_t chacha_nonce[12] = {0};
+    memcpy(chacha_nonce + 4, nonce + 16, 8);
+
+    chacha20_crypt(subkey, chacha_nonce, 1, ciphertext, ciphertext, text_len);
     return 1;
   }
 

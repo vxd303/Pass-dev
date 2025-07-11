@@ -150,10 +150,10 @@ PreservedAnalyses StringEncryptionPass::run(Module &M,
 
     // 1. 执行编译时加密
     std::vector<uint8_t> key = getRandomBytes(32);
-    std::vector<uint8_t> nonce = getRandomBytes(12);
+    std::vector<uint8_t> nonce = getRandomBytes(24); // Changed from 12 to 24 for XChaCha20
     std::vector<uint8_t> ciphertext;
     std::vector<uint8_t> tag;
-    chacha20_poly1305_encrypt(key, nonce, plaintext, ciphertext, tag);
+    xchacha20_poly1305_encrypt(key, nonce, plaintext, ciphertext, tag);
 
     // 2. 创建新的加密数据结构: { [N x i8], [16 x i8] }
     LLVMContext &Ctx = M.getContext();
@@ -287,7 +287,7 @@ void StringEncryptionPass::insertDecryptionCtor(
 
   // ... (后续调用解密函数的代码保持不变) ...
   Type *Int8Ty = Type::getInt8Ty(Ctx);
-  Type *NonceArrayTy = ArrayType::get(Int8Ty, 12);
+  Type *NonceArrayTy = ArrayType::get(Int8Ty, 24); // Changed from 12 to 24
   auto *NonceGV =
       new GlobalVariable(M, NonceArrayTy, true, GlobalValue::PrivateLinkage,
                          ConstantDataArray::get(Ctx, nonce), ".nonce");
@@ -297,9 +297,9 @@ void StringEncryptionPass::insertDecryptionCtor(
   Value *TagPtr =
       Builder.CreateStructGEP(EncryptedStructTy, EncryptedGV, 1, "tag.ptr");
 
-  Function *DecryptFunc = M.getFunction("__aead_chacha20_poly1305_decrypt");
+  Function *DecryptFunc = M.getFunction("__aead_xchacha20_poly1305_decrypt");
   if (!DecryptFunc) {
-    errs() << "Error: Runtime function '__aead_chacha20_poly1305_decrypt' not "
+    errs() << "Error: Runtime function '__aead_xchacha20_poly1305_decrypt' not "
               "found after linking.\n";
     CtorF->eraseFromParent();
     return;

@@ -6,10 +6,10 @@
 #include <vector>
 
 // 编译时使用的加密函数
-// Encrypts data and produces a 16-byte authentication tag.
-void chacha20_poly1305_encrypt(
+// Encrypts data and produces a 16-byte authentication tag using XChaCha20-Poly1305.
+void xchacha20_poly1305_encrypt(
     const std::vector<uint8_t>& key, 
-    const std::vector<uint8_t>& nonce,
+    const std::vector<uint8_t>& nonce, // Now 24 bytes for XChaCha20
     const std::vector<uint8_t>& plaintext,
     std::vector<uint8_t>& ciphertext,
     std::vector<uint8_t>& tag);
@@ -20,11 +20,11 @@ extern "C" {
     // Decrypts data in-place if the tag is valid.
     // Returns 1 on success, 0 on authentication failure.
     // On failure, it terminates the program.
-    int __aead_chacha20_poly1305_decrypt(
+    int __aead_xchacha20_poly1305_decrypt(
         uint8_t* ciphertext, // The ciphertext to be decrypted in-place
         size_t text_len,
         const uint8_t* key,
-        const uint8_t* nonce,
+        const uint8_t* nonce, // Now 24 bytes for XChaCha20
         const uint8_t* tag
     );
 }
