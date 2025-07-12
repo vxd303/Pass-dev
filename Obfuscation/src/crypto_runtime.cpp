@@ -10,7 +10,7 @@
 //#define debug
 
 // --- 开启运行时调试 ---
-
+#define debug
 #ifdef debug
 #define IC_DEBUG 1
 

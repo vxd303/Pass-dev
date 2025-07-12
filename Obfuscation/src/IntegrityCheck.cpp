@@ -193,11 +193,18 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M, ModuleAnalysisManager &AM) 
   debugprint("Found %zu functions to exclude from instrumentation via attributes.\n", noInstrumentFuncs.size());
 
   // --- 3. 基于“保护”列表创建所有占位符 ---
-  StructType *EncryptedHashTy = StructType::create(Ctx, {ArrayType::get(Type::getInt8Ty(Ctx), 32), ArrayType::get(Type::getInt8Ty(Ctx), 24), ArrayType::get(Type::getInt8Ty(Ctx), 16)}, "encrypted_hash");
   
+  // --- START OF CHANGE ---
+  // 核心修复：在创建具名结构体之前，先按名称查找。
+  // 这可以防止在 LTO 模式下因合并多个编译单元而导致重复的类型定义。
+  StructType *EncryptedHashTy = StructType::getTypeByName(Ctx, "encrypted_hash");
+  if (!EncryptedHashTy) {
+    EncryptedHashTy = StructType::create(Ctx, {ArrayType::get(Type::getInt8Ty(Ctx), 32), ArrayType::get(Type::getInt8Ty(Ctx), 24), ArrayType::get(Type::getInt8Ty(Ctx), 16)}, "encrypted_hash");
+  }
+  // --- END OF CHANGE ---
+
   // --- 核心修复：查找并安全地修改/替换弱符号，避免悬空指针 ---
 
-  // --- START OF CHANGE 2 ---
   // 将所有 Pass 创建的全局变量的链接类型从 ExternalLinkage 更改为 WeakODRLinkage。
   GlobalVariable *textHashGV = M.getGlobalVariable("__text_section_encrypted_hash");
   if (textHashGV) {
@@ -220,7 +227,13 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M, ModuleAnalysisManager &AM) 
   keyGV->setSection(".ic_key,aw");
 
   // 处理 __protected_funcs_info_table (类型不匹配，必须安全替换)
-  StructType *FuncInfoTy = StructType::create(Ctx, {Type::getInt64Ty(Ctx), Type::getInt64Ty(Ctx), EncryptedHashTy}, "protected_func_info");
+  // --- START OF CHANGE ---
+  // 对 protected_func_info 结构体也应用相同的“检查-若不存在则创建”模式。
+  StructType *FuncInfoTy = StructType::getTypeByName(Ctx, "protected_func_info");
+  if (!FuncInfoTy) {
+    FuncInfoTy = StructType::create(Ctx, {Type::getInt64Ty(Ctx), Type::getInt64Ty(Ctx), EncryptedHashTy}, "protected_func_info");
+  }
+  // --- END OF CHANGE ---
   ArrayType *InfoTableTy = ArrayType::get(FuncInfoTy, protectedFuncs.size());
 
   // 核心修复：创建一个非零的初始化器来填充表格。
