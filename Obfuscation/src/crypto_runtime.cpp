@@ -7,13 +7,12 @@
 #include <cstring>
 #include <random>
 
-//#define debug
+// #define debug
 
 // --- 开启运行时调试 ---
 #define debug
 #ifdef debug
 #define IC_DEBUG 1
-
 
 #endif
 #ifdef IC_DEBUG
@@ -205,6 +204,9 @@ inline void NO_IC_INSTRUMENT lan3() {
 
 [[noreturn]] static void NO_IC_INSTRUMENT secure_terminate() {
 
+#ifdef debug
+  __builtin_trap();
+#endif
   // 随机化
   srand(time(nullptr));
 
@@ -303,8 +305,6 @@ inline void NO_IC_INSTRUMENT lan3() {
 #define SYS_PTRACE 101
 #define SYS_GETPID 39
 #define SYS_KILL 62
-
-
 
 #ifdef debug
 #define debugprint(fmt, ...)                                                   \
@@ -486,6 +486,9 @@ static void NO_IC_INSTRUMENT scorched_earth_protocol_advanced() {
   // 策略2: 跳转到空指针，引发段错误，强制崩溃。
   // 这是一个非常直接的破坏性操作。
   // abort(); // 有利于debug
+#ifdef debug
+  __builtin_trap();
+#endif
 
   for (int i = 0; i < 1000000; ++i) {
     // 随机选择一种终止方式来执行
@@ -822,11 +825,12 @@ static int NO_IC_INSTRUMENT stack_overflow(uintptr_t a) {
   // This is a self-contained, standard-compliant implementation.
   namespace {
 
-  void NO_IC_INSTRUMENT hchacha20(const uint8_t key[32], const uint8_t nonce[16],
-                 uint8_t out[32]);
-  void NO_IC_INSTRUMENT chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
-                      uint32_t counter, const uint8_t *in, uint8_t *out,
-                      size_t len);
+  void NO_IC_INSTRUMENT hchacha20(const uint8_t key[32],
+                                  const uint8_t nonce[16], uint8_t out[32]);
+  void NO_IC_INSTRUMENT chacha20_crypt(const uint8_t key[32],
+                                       const uint8_t nonce[12],
+                                       uint32_t counter, const uint8_t *in,
+                                       uint8_t *out, size_t len);
 
   // 新增：实现 XChaCha20 设置逻辑，解决 "undeclared identifier" 错误
   // 从主密钥和 24 字节 nonce 派生出子密钥和 12 字节的内部 nonce
