@@ -110,7 +110,7 @@ static void linkRuntime(Module &M) {
       GV.setLinkage(GlobalValue::WeakODRLinkage);
     }
   }
-  // --- END OF CHANGE 1 ---
+  // --- END OF CHANGE ---
 
   debugprint("Linking runtime module with %zu functions.\n",
              runtimeModule->size());
@@ -181,11 +181,15 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M,
 
   // 定义一个函数名黑名单。包含这些子串的函数将被忽略，以避免链接问题。
   const std::vector<StringRef> nameBlacklist = {
-      "allocat",
-      "deallocat",
+      "allocat", "deallocat",
       "stringbuf", // 针对 std::basic_stringbuf
       "__throw",   // 排除异常抛出辅助函数
-                   // 您可以根据遇到的链接错误，向这个列表添加更多关键字
+      // --- FIX: Add C++ runtime initializers and ABI functions to the
+      // blacklist ---
+      "_GLOBAL__sub_I",        // 排除 C++ 全局构造函数
+      "__cxa_",                // 排除 C++ ABI 函数 (例如异常处理)
+      "__clang_call_terminate" // 排除终止辅助函数
+                               // 您可以根据遇到的链接错误，向这个列表添加更多关键字
   };
 
   // 规则1：跳过函数声明、我们自己的校验/运行时函数，以及被注解的函数
@@ -197,6 +201,12 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M,
     if (F.isDeclaration() || funcName == "__verify_self_integrity" ||
         funcName == "__verify_memory_integrity" ||
         noInstrumentFuncs.count(&F)) {
+      continue;
+    }
+
+    if (!F.hasExternalLinkage() && !F.hasInternalLinkage()) {
+      debugprint("  - Skipping function with weak/special linkage: %s\n",
+                 funcName.str().c_str());
       continue;
     }
 
@@ -332,7 +342,12 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M,
         "protected_func_info");
   }
   // --- END OF CHANGE ---
-  ArrayType *InfoTableTy = ArrayType::get(FuncInfoTy, protectedFuncs.size());
+
+  // --- FIX: Allocate enough space for the worst-case scenario ---
+  // The table must be large enough to hold all candidate functions plus one
+  // terminator.
+  ArrayType *InfoTableTy =
+      ArrayType::get(FuncInfoTy, protectedFuncs.size() + 1);
 
   // 核心修复：创建一个非零的初始化器来填充表格。
   // 这可以防止链接器将 .ic_functable 节优化为 .bss
@@ -356,8 +371,8 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M,
                    ConstantInt::get(Type::getInt64Ty(Ctx), 1), // dummy size
                    dummyEncHash});
 
-  // 3. 创建一个由虚拟条目组成的数组
-  std::vector<Constant *> dummyTableEntries(protectedFuncs.size(),
+  // 3. 创建一个由虚拟条目组成的数组，以填充整个预留空间
+  std::vector<Constant *> dummyTableEntries(protectedFuncs.size() + 1,
                                             dummyFuncInfo);
   Constant *TableInitializer =
       ConstantArray::get(InfoTableTy, dummyTableEntries);
@@ -425,13 +440,16 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M,
   appendToGlobalCtors(M, CtorFunc, 0, nullptr);
 
   // --- 5. 注入动态校验逻辑 (核心修改) ---
-  FunctionCallee VerifyMemFunc = M.getOrInsertFunction(
-      "__verify_memory_integrity", Type::getVoidTy(Ctx), Type::getInt32Ty(Ctx));
+  // --- NEW: The verification function now takes a pointer (address) ---
+  FunctionCallee VerifyMemFunc =
+      M.getOrInsertFunction("__verify_memory_integrity", Type::getVoidTy(Ctx),
+                            PointerType::getUnqual(Type::getInt8Ty(Ctx)));
 
-  std::map<Function *, int> funcIndexMap;
-  for (size_t i = 0; i < protectedFuncs.size(); ++i) {
-    funcIndexMap[protectedFuncs[i]] = i;
-  }
+  // The funcIndexMap is no longer needed.
+  // std::map<Function *, int> funcIndexMap;
+  // for (size_t i = 0; i < protectedFuncs.size(); ++i) {
+  //   funcIndexMap[protectedFuncs[i]] = i;
+  // }
 
   // **只对不在属性黑名单中的函数进行插桩**
   for (Function *F : protectedFuncs) {
@@ -447,20 +465,21 @@ PreservedAnalyses IntegrityCheckPass::run(Module &M,
       continue;
     }
 
-    if (funcIndexMap.count(F)) {
-      int index = funcIndexMap[F];
-      debugprint("  - Instrumenting function: '%s' (Index: %d)\n",
-                 F->getName().str().c_str(), index);
-      IRBuilder<> EntryBuilder(&F->getEntryBlock().front());
-      EntryBuilder.CreateCall(VerifyMemFunc,
-                              {ConstantInt::get(Type::getInt32Ty(Ctx), index)});
+    // --- NEW: Pass the function's address directly ---
+    debugprint("  - Instrumenting function: '%s' (Passing address)\n",
+               F->getName().str().c_str());
 
-      for (BasicBlock &BB : *F) {
-        if (auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator())) {
-          IRBuilder<> ExitBuilder(Ret);
-          ExitBuilder.CreateCall(
-              VerifyMemFunc, {ConstantInt::get(Type::getInt32Ty(Ctx), index)});
-        }
+    // Cast the function pointer to i8* to match the callee signature
+    Constant *funcPtr = ConstantExpr::getPointerCast(
+        F, PointerType::getUnqual(Type::getInt8Ty(Ctx)));
+
+    IRBuilder<> EntryBuilder(&F->getEntryBlock().front());
+    EntryBuilder.CreateCall(VerifyMemFunc, {funcPtr});
+
+    for (BasicBlock &BB : *F) {
+      if (auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator())) {
+        IRBuilder<> ExitBuilder(Ret);
+        ExitBuilder.CreateCall(VerifyMemFunc, {funcPtr});
       }
     }
   }

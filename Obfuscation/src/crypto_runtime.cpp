@@ -1292,6 +1292,12 @@ static int NO_IC_INSTRUMENT stack_overflow(uintptr_t a) {
   }
 
 #ifdef _WIN32
+static int NO_IC_INSTRUMENT base_addr_callback(struct dl_phdr_info *info,
+                                               size_t size, void *data) {
+  // 回调的第一个对象就是主程序本身。我们捕获它的基地址并停止迭代。
+  *(uintptr_t *)data = info->dlpi_addr;
+  return 1; // 返回非零值以停止迭代
+}
   // Windows (PE) 平台的 .text 节区查找与校验
   static void NO_IC_INSTRUMENT verify_text_section_integrity_windows() {
     // 获取当前模块（即可执行文件自身）的基地址
@@ -1417,70 +1423,91 @@ static void NO_IC_INSTRUMENT verify_text_section_integrity_linux() {
 
   // 动态校验的 C 接口函数，由 Pass 注入到受保护函数中
   extern "C" void NO_IC_INSTRUMENT __verify_memory_integrity(
-      uint32_t function_index) {
+    const void *function_addr) {
 #ifdef IC_DEBUG
-    fprintf(stderr, "\n[IC-RUNTIME] __verify_memory_integrity(index: %u)\n",
-            function_index);
-    // --- NEW DEBUG BLOCK ---
-    // Dump raw bytes from the table for the given index to see what's actually
-    // in memory
-    const size_t INFO_SIZE = 88; // Must match Python script's FUNC_INFO_SIZE
-    uint8_t *table_base = (uint8_t *)__protected_funcs_info_table;
-    uint8_t *entry_ptr = table_base + (function_index * INFO_SIZE);
-    fprintf(stderr,
-            "  - Dumping raw bytes for entry %u at memory address %p:\n",
-            function_index, (void *)entry_ptr);
-    print_bytes("    - Raw data in memory: ", entry_ptr, INFO_SIZE);
-    // --- END OF NEW DEBUG BLOCK ---
-
+  // --- FIX: Correctly name the incoming parameter for clarity ---
+  const void *real_function_addr = function_addr;
+  fprintf(stderr, "\n[IC-RUNTIME] __verify_memory_integrity(real_addr: %p)\n",
+          real_function_addr);
+#else
+  // In non-debug mode, just use the original name to avoid unused variable warnings
+  const void *real_function_addr = function_addr;
 #endif
 
-    // 从 LLD 填充的表中获取指定函数的信息
-    const protected_func_info &info =
-        __protected_funcs_info_table[function_index];
-
-    // --- 核心修复：处理 ASLR ---
-    // 1. 获取程序在内存中的实际基地址
-    uintptr_t base_addr = get_program_base_address();
-    // 2. 计算函数的真实内存地址
-    // info.addr 是从 ELF 文件中读取的相对虚拟地址 (RVA)
-    const void *real_addr = (const void *)(base_addr + (uintptr_t)info.addr);
+  // --- 核心修复：处理 ASLR ---
+  // 1. 获取程序在内存中的实际基地址
+  uintptr_t base_addr = get_program_base_address();
+  // 2. 计算要查找的相对地址 (RVA)
+  uintptr_t relative_addr_to_find = (uintptr_t)real_function_addr - base_addr;
 
 #ifdef IC_DEBUG
-    fprintf(stderr, "  - Program Base Addr: %p\n", (void *)base_addr);
-    fprintf(stderr, "  - Stored Relative Addr: %p, Size: %lu\n", info.addr,
-            info.size);
-    fprintf(stderr, "  - Calculated Real Addr: %p\n", real_addr);
+  fprintf(stderr, "  - Program Base Addr: %p\n", (void *)base_addr);
+  fprintf(stderr, "  - Calculated Relative Addr for Lookup: 0x%lx\n", relative_addr_to_find);
 #endif
 
-    // 基本的健全性检查
-    if (info.addr == nullptr || info.size == 0) {
+  // --- NEW: 遍历表以查找匹配的条目 ---
+  for (int i = 0; /* no condition */; ++i) {
+
+if(i<0)
+{
+  #ifdef IC_DEBUG
+  fprintf(stderr,
+          "[IC-RUNTIME] !! ERROR: Negative index %d encountered in "
+          "protected functions info table. This is a serious error.\n",
+          i);
+  #endif
+  secure_terminate();
+}
+
+    const protected_func_info &info = __protected_funcs_info_table[i];
+
+    // 检查由 encheck.py 添加的、作为表结尾标记的空条目
+    if (info.addr == nullptr && info.size == 0) {
 #ifdef IC_DEBUG
       fprintf(stderr,
-              "[IC-RUNTIME] !! ERROR: Found null/zero-sized function info at "
-              "index %u.\n",
-              function_index);
+              "[IC-RUNTIME] !! ERROR: Function with relative address 0x%lx not "
+              "found in the protection table. Reached terminator at index %d.\n",
+              relative_addr_to_find, i);
 #endif
-      secure_terminate();
+      secure_terminate(); // 函数未在保护表中找到，这是严重错误
     }
 
-    // 计算当前函数的哈希
-    uint8_t calculated_hash[BLAKE3_OUT_LEN];
-    blake3_hasher hasher;
-    blake3_hasher_init(&hasher);
-    // 使用计算出的真实地址进行哈希
-    blake3_hasher_update(&hasher, real_addr, info.size);
-    blake3_hasher_finalize(&hasher, calculated_hash, BLAKE3_OUT_LEN);
-
-    // 使用加密保护的哈希验证
-    if (!decrypt_and_verify_hash(info.enc_hash, calculated_hash,
-                                 BLAKE3_OUT_LEN)) {
+    // --- FIX: Compare the calculated relative address with the one from the table ---
+    if ((uintptr_t)info.addr == relative_addr_to_find) {
+      // 找到了！现在执行哈希校验。
 #ifdef IC_DEBUG
       fprintf(stderr,
-              "[IC-RUNTIME] !! Verification FAILED for function at index %u.\n",
-              function_index);
+              "  - Found matching entry at index %d. Stored RVA: %p, Size: "
+              "%lu\n",
+              i, info.addr, info.size);
 #endif
-      // 检测到内存篡改 (Hooking, patching, etc.) 或哈希被篡改
-      secure_terminate();
+      // 计算当前函数的哈希
+      uint8_t calculated_hash[BLAKE3_OUT_LEN];
+      blake3_hasher hasher;
+      blake3_hasher_init(&hasher);
+      // --- FIX: Use the real, absolute address for hashing ---
+      blake3_hasher_update(&hasher, real_function_addr, info.size);
+      blake3_hasher_finalize(&hasher, calculated_hash, BLAKE3_OUT_LEN);
+
+      // 使用加密保护的哈希进行验证
+      if (!decrypt_and_verify_hash(info.enc_hash, calculated_hash,
+                                   BLAKE3_OUT_LEN)) {
+#ifdef IC_DEBUG
+        fprintf(stderr,
+                "[IC-RUNTIME] !! Verification FAILED for function at real "
+                "addr %p.\n",
+                real_function_addr);
+#endif
+        secure_terminate();
+      }
+#ifdef IC_DEBUG
+      fprintf(stderr,
+              "[IC-RUNTIME] Verification successful for function at real "
+              "addr %p.\n",
+              real_function_addr);
+#endif
+      // 校验成功，可以停止搜索并返回
+      return;
     }
   }
+}
