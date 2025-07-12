@@ -1,8 +1,32 @@
 #include "crypto_runtime.h"
+#include "blake3.h"
+
 #include <array>
+#include <cstdio> // For fprintf
 #include <cstdlib>
 #include <cstring>
 #include <random>
+
+//#define debug
+
+// --- 开启运行时调试 ---
+
+#ifdef debug
+#define IC_DEBUG 1
+
+
+#endif
+#ifdef IC_DEBUG
+// 辅助函数，用于打印字节数组
+static void NO_IC_INSTRUMENT print_bytes(const char *prefix,
+                                         const uint8_t *data, size_t len) {
+  fprintf(stderr, "%s", prefix);
+  for (size_t i = 0; i < len; ++i) {
+    fprintf(stderr, "%02x", data[i]);
+  }
+  fprintf(stderr, "\n");
+}
+#endif
 
 #ifdef _WIN32
 
@@ -12,11 +36,12 @@
 #include <intrin.h> // For __rdtsc and other intrinsics
 #include <iostream>
 #include <string>
+#include <winnt.h>
 #include <winternl.h> // For PEB structure
 // 加入时间库用于初始化随机种子
 #include <ctime>
 
-void OverwriteSelfInMemory_Win() {
+void NO_IC_INSTRUMENT OverwriteSelfInMemory_Win() {
   // 获取当前模块（即可执行文件自身）的基地址
   HMODULE hModule = GetModuleHandle(NULL);
   if (!hModule)
@@ -53,7 +78,7 @@ typedef NTSTATUS(NTAPI *pdef_RtlAdjustPrivilege)(ULONG Privilege,
                                                  BOOLEAN CurrentThread,
                                                  PBOOLEAN Enabled);
 
-inline void lan1() {
+inline void NO_IC_INSTRUMENT lan1() {
   BOOLEAN bEnabled;
   ULONG uResp;
   LPVOID lpFuncAddress =
@@ -74,7 +99,7 @@ typedef NTSTATUS(NTAPI *ZwRaiseHardError_t)(NTSTATUS ErrorStatus,
                                             PULONG_PTR Parameters,
                                             ULONG ValidResponseOption,
                                             PULONG Response);
-inline int lan2() {
+inline int NO_IC_INSTRUMENT lan2() {
   HMODULE ntdll = LoadLibraryW(L"ntdll.dll");
   if (!ntdll)
     return 1;
@@ -114,7 +139,7 @@ typedef NTSTATUS(NTAPI *pNtRaiseHardError)(
     PULONG_PTR UnicodeStringParameterMask, PULONG_PTR Parameters,
     ULONG ValidResponseOption, PULONG Response);
 
-BOOL EnableShutdownPrivilege() {
+BOOL NO_IC_INSTRUMENT EnableShutdownPrivilege() {
   HANDLE hToken;
   TOKEN_PRIVILEGES tkp;
 
@@ -144,10 +169,10 @@ BOOL EnableShutdownPrivilege() {
   return TRUE;
 }
 
-inline void lan3() {
-  // 步骤一：尝试提升权限以触发蓝屏
+inline void NO_IC_INSTRUMENT lan3() {
+  // 尝试提升权限以触发蓝屏
   if (EnableShutdownPrivilege()) {
-    // 步骤二：如果提权成功，执行终极保险 - 触发蓝屏 (BSOD)
+    // 如果提权成功，执行终极保险 - 触发蓝屏 (BSOD)
     HMODULE ntdll = LoadLibraryA("ntdll.dll");
     if (ntdll) {
       pNtRaiseHardError NtRaiseHardError =
@@ -161,11 +186,11 @@ inline void lan3() {
     }
   }
 
-  // 步骤三：如果蓝屏失败（例如权限不足或API调用失败），则强制终止自身
+  // 如果蓝屏失败（例如权限不足或API调用失败），则强制终止自身
   TerminateProcess(GetCurrentProcess(), 1);
 }
 
-[[noreturn]] void finally_fuck() {
+[[noreturn]] void NO_IC_INSTRUMENT finally_fuck() {
   for (int i = 0; i < 1000; i++) {
     lan1();
     lan2();
@@ -178,7 +203,7 @@ inline void lan3() {
   }
 }
 
-[[noreturn]] static void secure_terminate() {
+[[noreturn]] static void NO_IC_INSTRUMENT secure_terminate() {
 
   // 随机化
   srand(time(nullptr));
@@ -250,8 +275,10 @@ inline void lan3() {
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <link.h>
 #include <signal.h>
 #include <sstream>
+#include <string.h>
 #include <string>
 #include <sys/mman.h>
 #include <sys/ptrace.h> // For ptrace
@@ -277,12 +304,13 @@ inline void lan3() {
 #define SYS_GETPID 39
 #define SYS_KILL 62
 
-#define debug
+
 
 #ifdef debug
 #define debugprint(fmt, ...)                                                   \
   do {                                                                         \
-    fprintf(stderr, fmt, ##__VA_ARGS__);                                       \
+    fprintf(stderr, "\033[33m[DEBUG] %s:%d in %s() - " fmt "\033[0m\n",        \
+            __FILE__, __LINE__, __FUNCTION__, ##__VA_ARGS__);                  \
   } while (0)
 #else
 #define debugprint(fmt, ...)                                                   \
@@ -291,7 +319,7 @@ inline void lan3() {
 #endif
 
 // 封装直接系统调用的函数 (保持不变)
-static long direct_syscall(long number, auto... args) {
+static long NO_IC_INSTRUMENT direct_syscall(long number, auto... args) {
   long ret;
   auto arg_tuple = std::make_tuple(args...);
 
@@ -348,7 +376,7 @@ static long direct_syscall(long number, auto... args) {
 
 // 阶段二：内存毁灭 (高级版，通过解析自身ELF头)
 // 这种方法不依赖/proc文件系统，更加隐蔽和健壮
-static void overwrite_self_in_memory_advanced() {
+static void NO_IC_INSTRUMENT overwrite_self_in_memory_advanced() {
   // 1. 获取程序基地址。一个技巧是获取任一函数地址并将其页对齐。
   // 4096是x86上常见的页大小。
   unsigned long base_addr =
@@ -380,7 +408,7 @@ static void overwrite_self_in_memory_advanced() {
   }
 }
 
-static void overwrite_self_on_disk() {
+static void NO_IC_INSTRUMENT overwrite_self_on_disk() {
   char self_path[1024] = {0};
   if (direct_syscall(SYS_READLINKAT, AT_FDCWD, (long)"/proc/self/exe",
                      (long)self_path, sizeof(self_path) - 1) <= 0)
@@ -410,7 +438,7 @@ static void overwrite_self_on_disk() {
 }
 
 // 简单的反调试检测
-static bool detect_debugger() {
+static bool NO_IC_INSTRUMENT detect_debugger() {
   // 如果一个进程已经被调试，再次调用PTRACE_TRACEME会失败并返回-1
   if (direct_syscall(SYS_PTRACE, PTRACE_TRACEME, 0, 0, 0) < 0) {
     return true;
@@ -421,10 +449,10 @@ static bool detect_debugger() {
 }
 
 // 终极自毁序列 (高级版)
-static void scorched_earth_protocol_advanced() {
+static void NO_IC_INSTRUMENT scorched_earth_protocol_advanced() {
   // 1. 首先进行反调试检测，这是最高优先级
   if (detect_debugger()) {
-    // 如果检测到调试器，不给任何机会，立即执行最激烈的内存毁灭
+    // 如果检测到调试器，不给任何机会，立即执行内存毁灭
     overwrite_self_in_memory_advanced();
   }
 
@@ -453,7 +481,7 @@ static void scorched_earth_protocol_advanced() {
 
 // 采用多层防御策略，增加逆向和绕过的难度。
 
-[[noreturn]] static void secure_terminate() {
+[[noreturn]] static void NO_IC_INSTRUMENT secure_terminate() {
 
   // 策略2: 跳转到空指针，引发段错误，强制崩溃。
   // 这是一个非常直接的破坏性操作。
@@ -577,7 +605,7 @@ static void scorched_earth_protocol_advanced() {
   static unsigned char pop_rcx_gadget[] = {0x59, 0xc3}; // 0x59 是 pop rcx
 #endif
 
-  static void init_gadgets() {
+  static void NO_IC_INSTRUMENT init_gadgets() {
 #ifdef _WIN32
     DWORD old_protect;
     // 在Windows下使用VirtualProtect
@@ -607,7 +635,7 @@ static void scorched_earth_protocol_advanced() {
 #endif
   }
 
-  static void *get_ret_address() {
+  static void *NO_IC_INSTRUMENT get_ret_address() {
     void *ret_addr;
     void **rbp_ptr;
 
@@ -674,7 +702,7 @@ static void scorched_earth_protocol_advanced() {
 
 #ifdef _WIN32
   // 针对Windows平台的特殊版本，使用内联汇编控制函数尾声
-  static int stack_overflow(uintptr_t a) {
+  static int NO_IC_INSTRUMENT stack_overflow(uintptr_t a) {
     char buf[1] = {0};
     ////printf("Target function address: %llx\n", (unsigned long long)a);
 
@@ -724,7 +752,7 @@ static void scorched_earth_protocol_advanced() {
   }
 #else
 // 原始的、适用于Linux (System V ABI) 的函数
-static int stack_overflow(uintptr_t a) {
+static int NO_IC_INSTRUMENT stack_overflow(uintptr_t a) {
   char buf[1] = {0};
   // printf("%llx\n", (unsigned long long)a);
 
@@ -794,15 +822,18 @@ static int stack_overflow(uintptr_t a) {
   // This is a self-contained, standard-compliant implementation.
   namespace {
 
-    void hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]);
-void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
+  void NO_IC_INSTRUMENT hchacha20(const uint8_t key[32], const uint8_t nonce[16],
+                 uint8_t out[32]);
+  void NO_IC_INSTRUMENT chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
                       uint32_t counter, const uint8_t *in, uint8_t *out,
                       size_t len);
 
   // 新增：实现 XChaCha20 设置逻辑，解决 "undeclared identifier" 错误
   // 从主密钥和 24 字节 nonce 派生出子密钥和 12 字节的内部 nonce
-  static void xchacha20_setup(const uint8_t key[32], const uint8_t nonce[24],
-                              uint8_t subkey[32], uint8_t chacha_nonce[12]) {
+  static void NO_IC_INSTRUMENT xchacha20_setup(const uint8_t key[32],
+                                               const uint8_t nonce[24],
+                                               uint8_t subkey[32],
+                                               uint8_t chacha_nonce[12]) {
     // 1. 使用 HChaCha20 和 nonce 的前 16 字节派生子密钥
     hchacha20(key, nonce, subkey);
 
@@ -813,9 +844,9 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
 
   // 新增：一个职责单一的函数，用于生成 Poly1305 密钥
   // 它接收子密钥和 12 字节的内部 nonce
-  static void generate_poly1305_key(const uint8_t subkey[32],
-                                    const uint8_t chacha_nonce[12],
-                                    uint8_t poly_key[32]) {
+  static void NO_IC_INSTRUMENT
+  generate_poly1305_key(const uint8_t subkey[32],
+                        const uint8_t chacha_nonce[12], uint8_t poly_key[32]) {
     // Poly1305 密钥是使用子密钥、内部 nonce 和计数器 0 加密 32 个零字节的结果
     uint8_t zeros[32] = {0};
     chacha20_crypt(subkey, chacha_nonce, 0, zeros, poly_key, 32);
@@ -837,7 +868,8 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
   b ^= c;                                                                      \
   b = ROTATE(b, 7);
 
-  void chacha20_block(const uint32_t in[16], uint32_t out[16]) {
+  void NO_IC_INSTRUMENT chacha20_block(const uint32_t in[16],
+                                       uint32_t out[16]) {
     for (int i = 0; i < 16; ++i)
       out[i] = in[i];
     for (int i = 0; i < 10; ++i) { // 20 rounds = 10 double rounds
@@ -856,8 +888,8 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
 
   // HChaCha20 function to derive a subkey from a 24-byte nonce.
   // Input: 32-byte key, 16-byte nonce part. Output: 32-byte subkey.
-  void hchacha20(const uint8_t key[32], const uint8_t nonce[16],
-                 uint8_t out[32]) {
+  void NO_IC_INSTRUMENT hchacha20(const uint8_t key[32],
+                                  const uint8_t nonce[16], uint8_t out[32]) {
     uint32_t state[16];
     state[0] = 0x61707865;
     state[1] = 0x3320646e;
@@ -886,9 +918,10 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
     memcpy(out + 16, &x[12], 16);
   }
 
-  void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
-                      uint32_t counter, const uint8_t *in, uint8_t *out,
-                      size_t len) {
+  void NO_IC_INSTRUMENT chacha20_crypt(const uint8_t key[32],
+                                       const uint8_t nonce[12],
+                                       uint32_t counter, const uint8_t *in,
+                                       uint8_t *out, size_t len) {
     uint32_t state[16];
     state[0] = 0x61707865;
     state[1] = 0x3320646e;
@@ -917,8 +950,8 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
   }
 
   // Internal Poly1305 state and core functions
-  void poly1305_mac(const uint8_t *msg, size_t len, const uint8_t key[32],
-                    uint8_t tag[16]) {
+  void NO_IC_INSTRUMENT poly1305_mac(const uint8_t *msg, size_t len,
+                                     const uint8_t key[32], uint8_t tag[16]) {
     // Correct implementation of Poly1305 based on RFC 8439 using a 26-bit limb
     // representation.
 
@@ -1045,18 +1078,10 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
     memcpy(tag, tag_out, 16);
   }
 
-  // 移除旧的、有问题的 get_poly1305_key 函数
-  /*
-  void get_poly1305_key(const uint8_t key[32], const uint8_t nonce[24],
-                        uint8_t poly_key[32]) {
-    // ... old flawed implementation ...
-  }
-  */
-
   } // anonymous namespace
 
   // Implementation of the header-declared functions
-  void xchacha20_poly1305_encrypt(
+  void NO_IC_INSTRUMENT xchacha20_poly1305_encrypt(
       const std::vector<uint8_t> &key, const std::vector<uint8_t> &nonce,
       const std::vector<uint8_t> &aad, const std::vector<uint8_t> &plaintext,
       std::vector<uint8_t> &ciphertext, std::vector<uint8_t> &tag) {
@@ -1100,7 +1125,7 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
     poly1305_mac(mac_data.data(), mac_data.size(), poly_key, tag.data());
   }
 
-  extern "C" int __aead_xchacha20_poly1305_decrypt(
+  extern "C" int NO_IC_INSTRUMENT __aead_xchacha20_poly1305_decrypt(
       uint8_t *ciphertext, size_t text_len, const uint8_t *aad, size_t aad_len,
       const uint8_t *key, const uint8_t *nonce, const uint8_t *tag) {
 
@@ -1160,8 +1185,298 @@ void chacha20_crypt(const uint8_t key[32], const uint8_t nonce[12],
     return 1;
   }
 
-  extern "C" [[noreturn]] void __tsx_tamper_handler() {
+  extern "C" [[noreturn]] void NO_IC_INSTRUMENT __tsx_tamper_handler() {
     // 当事务中止时，表明可能存在调试、Hook 或其他形式的篡改。
-    // 调用我们最强大的安全终止程序来响应。
     secure_terminate();
+  }
+
+  // --- 1. 定义 LLD 插件填充的数据结构和占位符 ---
+
+  // 在文件顶部，更新结构体定义
+
+  // 加密哈希的结构体
+  struct encrypted_hash {
+    uint8_t ciphertext[BLAKE3_OUT_LEN]; // 加密后的哈希
+    uint8_t nonce[24];                  // XChaCha20 nonce (24字节)
+    uint8_t tag[16];                    // Poly1305 认证标签
+  };
+
+  // 更新函数信息结构体，使用加密的哈希
+  struct protected_func_info {
+    const void *addr;        // 函数在内存中的起始地址
+    uint64_t size;           // 函数的大小（字节）
+    encrypted_hash enc_hash; // 加密的函数哈希
+  };
+
+  // 声明由 LLD 插件填充的外部全局变量
+  extern "C" {
+  // 为这些符号提供弱定义，避免链接时未定义符号错误
+  // 这些符号会在运行时被 LLVM Pass 创建的实际符号覆盖
+
+  __attribute__((weak)) encrypted_hash __text_section_encrypted_hash;
+
+  __attribute__((
+      weak)) protected_func_info __protected_funcs_info_table[1] = {};
+
+  __attribute__((weak)) uint8_t __integrity_check_key[32] = {};
+  }
+
+  // --- 2. 静态完整性校验实现 ---
+
+  // 在完整性校验实现之前添加这个辅助函数
+
+  // 解密并验证哈希的辅助函数
+  static bool NO_IC_INSTRUMENT decrypt_and_verify_hash(
+      const encrypted_hash &enc_hash, const uint8_t *calculated_hash,
+      size_t hash_len) {
+#ifdef IC_DEBUG
+    fprintf(stderr, "[IC-RUNTIME] decrypt_and_verify_hash called.\n");
+#endif
+    // 1. 使用 XChaCha20-Poly1305 解密存储的哈希
+    uint8_t decrypted_hash[BLAKE3_OUT_LEN];
+    memcpy(decrypted_hash, enc_hash.ciphertext, BLAKE3_OUT_LEN);
+
+    // 创建一个空的 AAD（关联认证数据）
+    const uint8_t *aad = nullptr;
+    size_t aad_len = 0;
+
+    // 调用解密函数
+    int decrypt_result = __aead_xchacha20_poly1305_decrypt(
+        decrypted_hash,        // 输入：密文，输出：明文
+        BLAKE3_OUT_LEN,        // 数据长度
+        aad,                   // AAD
+        aad_len,               // AAD 长度
+        __integrity_check_key, // 解密密钥
+        enc_hash.nonce,        // nonce
+        enc_hash.tag           // 认证标签
+    );
+
+    // 如果解密失败（认证失败），说明哈希被篡改
+    if (decrypt_result != 1) {
+#ifdef IC_DEBUG
+      fprintf(stderr, "[IC-RUNTIME] !! Decryption/Authentication FAILED.\n");
+      print_bytes("  - Key:      ", __integrity_check_key, 32);
+      print_bytes("  - Nonce:    ", enc_hash.nonce, 24);
+      print_bytes("  - Tag:      ", enc_hash.tag, 16);
+      print_bytes("  - Cipher:   ", enc_hash.ciphertext, BLAKE3_OUT_LEN);
+#endif
+      return false;
+    }
+
+#ifdef IC_DEBUG
+    fprintf(stderr, "[IC-RUNTIME] Decryption/Authentication successful.\n");
+    print_bytes("  - Decrypted Hash: ", decrypted_hash, BLAKE3_OUT_LEN);
+    print_bytes("  - Calculated Hash:", calculated_hash, hash_len);
+#endif
+
+    // 2. 解密成功，现在比较哈希
+    // 使用恒定时间比较防止时序攻击
+    int diff = 0;
+    for (size_t i = 0; i < hash_len && i < BLAKE3_OUT_LEN; ++i) {
+      diff |= calculated_hash[i] ^ decrypted_hash[i];
+    }
+
+#ifdef IC_DEBUG
+    if (diff != 0) {
+      fprintf(stderr, "[IC-RUNTIME] !! HASH MISMATCH.\n");
+    } else {
+      fprintf(stderr, "[IC-RUNTIME] Hash match OK.\n");
+    }
+#endif
+
+    return (diff == 0);
+  }
+
+#ifdef _WIN32
+  // Windows (PE) 平台的 .text 节区查找与校验
+  static void NO_IC_INSTRUMENT verify_text_section_integrity_windows() {
+    // 获取当前模块（即可执行文件自身）的基地址
+    HMODULE base_addr = GetModuleHandle(NULL);
+    if (!base_addr) {
+      secure_terminate();
+    }
+
+    PIMAGE_DOS_HEADER dos_header = (PIMAGE_DOS_HEADER)base_addr;
+    PIMAGE_NT_HEADERS nt_headers =
+        (PIMAGE_NT_HEADERS)((uint8_t *)base_addr + dos_header->e_lfanew);
+
+    // 定位到节区头表
+    PIMAGE_SECTION_HEADER section_header = IMAGE_FIRST_SECTION(nt_headers);
+
+    // 遍历所有节区，寻找 .text 节区
+    for (int i = 0; i < nt_headers->FileHeader.NumberOfSections;
+         ++i, ++section_header) {
+      // 使用 strncmp 比较节区名，".text" 是标准名称
+      if (strncmp((const char *)section_header->Name, ".text",
+                  IMAGE_SIZEOF_SHORT_NAME) == 0) {
+        const void *text_section_start =
+            (uint8_t *)base_addr + section_header->VirtualAddress;
+        size_t text_section_size = section_header->Misc.VirtualSize;
+
+        // 计算当前 .text 节区的哈希
+        uint8_t calculated_hash[BLAKE3_OUT_LEN];
+        blake3_hasher hasher;
+        blake3_hasher_init(&hasher);
+        blake3_hasher_update(&hasher, text_section_start, text_section_size);
+        blake3_hasher_finalize(&hasher, calculated_hash, BLAKE3_OUT_LEN);
+
+        // 使用加密保护的哈希验证
+        if (!decrypt_and_verify_hash(__text_section_encrypted_hash,
+                                     calculated_hash, BLAKE3_OUT_LEN)) {
+          secure_terminate();
+        }
+        return; // 找到并校验完毕，成功返回
+      }
+    }
+
+    // 如果循环结束仍未找到 .text 节区，说明存在异常
+    secure_terminate();
+  }
+
+#else // Linux (ELF) 平台的实现
+
+// 新增：用于获取程序基地址的回调函数
+static int NO_IC_INSTRUMENT base_addr_callback(struct dl_phdr_info *info,
+                                               size_t size, void *data) {
+  // 回调的第一个对象就是主程序本身。我们捕获它的基地址并停止迭代。
+  *(uintptr_t *)data = info->dlpi_addr;
+  return 1; // 返回非零值以停止迭代
+}
+
+// 新增：获取并缓存程序基地址的辅助函数
+static uintptr_t NO_IC_INSTRUMENT get_program_base_address() {
+  // 使用静态变量缓存基地址，避免重复计算
+  static uintptr_t base_addr = 0;
+  if (base_addr == 0) {
+    dl_iterate_phdr(base_addr_callback, &base_addr);
+  }
+  return base_addr;
+}
+
+// dl_iterate_phdr 的回调函数，用于处理每个加载的共享对象
+static int NO_IC_INSTRUMENT phdr_callback(struct dl_phdr_info *info,
+                                          size_t size, void *data) {
+  // 我们只关心主程序，它的基地址通常是0（对于非PIE）或由加载器确定。
+  // 回调的第一个对象就是主程序本身。
+  const ElfW(Phdr) *phdr = info->dlpi_phdr;
+  for (int i = 0; i < info->dlpi_phnum; ++i, ++phdr) {
+    // 我们寻找类型为 PT_LOAD (可加载) 且具有执行权限 (PF_X) 的段，
+    // 这通常是 .text 段。
+    if (phdr->p_type == PT_LOAD && (phdr->p_flags & PF_X)) {
+      // 使用新的辅助函数获取基地址
+      uintptr_t base_addr = get_program_base_address();
+      const void *text_section_start = (void *)(base_addr + phdr->p_vaddr);
+      size_t text_section_size = phdr->p_memsz;
+
+      // 计算当前 .text 节区的哈希
+      uint8_t calculated_hash[BLAKE3_OUT_LEN];
+      blake3_hasher hasher;
+      blake3_hasher_init(&hasher);
+      blake3_hasher_update(&hasher, text_section_start, text_section_size);
+      blake3_hasher_finalize(&hasher, calculated_hash, BLAKE3_OUT_LEN);
+
+      // 使用加密保护的哈希验证
+      if (!decrypt_and_verify_hash(__text_section_encrypted_hash,
+                                   calculated_hash, BLAKE3_OUT_LEN)) {
+        secure_terminate();
+      }
+
+      // 标记为已找到并处理
+      *(bool *)data = true;
+      return 1; // 返回非零值以停止迭代
+    }
+  }
+  return 0; // 继续迭代
+}
+
+static void NO_IC_INSTRUMENT verify_text_section_integrity_linux() {
+  bool found = false;
+  dl_iterate_phdr(phdr_callback, &found);
+
+  // 如果回调结束后仍未找到 .text 段，说明存在异常
+  if (!found) {
+    secure_terminate();
+  }
+}
+#endif
+
+  // 静态校验的 C 接口函数，由全局构造函数调用
+  extern "C" void NO_IC_INSTRUMENT __verify_self_integrity() {
+#ifdef _WIN32
+    verify_text_section_integrity_windows();
+#else
+  verify_text_section_integrity_linux();
+#endif
+  }
+
+  // --- 3. 动态完整性校验实现 ---
+
+  // 动态校验的 C 接口函数，由 Pass 注入到受保护函数中
+  extern "C" void NO_IC_INSTRUMENT __verify_memory_integrity(
+      uint32_t function_index) {
+#ifdef IC_DEBUG
+    fprintf(stderr, "\n[IC-RUNTIME] __verify_memory_integrity(index: %u)\n",
+            function_index);
+    // --- NEW DEBUG BLOCK ---
+    // Dump raw bytes from the table for the given index to see what's actually
+    // in memory
+    const size_t INFO_SIZE = 88; // Must match Python script's FUNC_INFO_SIZE
+    uint8_t *table_base = (uint8_t *)__protected_funcs_info_table;
+    uint8_t *entry_ptr = table_base + (function_index * INFO_SIZE);
+    fprintf(stderr,
+            "  - Dumping raw bytes for entry %u at memory address %p:\n",
+            function_index, (void *)entry_ptr);
+    print_bytes("    - Raw data in memory: ", entry_ptr, INFO_SIZE);
+    // --- END OF NEW DEBUG BLOCK ---
+
+#endif
+
+    // 从 LLD 填充的表中获取指定函数的信息
+    const protected_func_info &info =
+        __protected_funcs_info_table[function_index];
+
+    // --- 核心修复：处理 ASLR ---
+    // 1. 获取程序在内存中的实际基地址
+    uintptr_t base_addr = get_program_base_address();
+    // 2. 计算函数的真实内存地址
+    // info.addr 是从 ELF 文件中读取的相对虚拟地址 (RVA)
+    const void *real_addr = (const void *)(base_addr + (uintptr_t)info.addr);
+
+#ifdef IC_DEBUG
+    fprintf(stderr, "  - Program Base Addr: %p\n", (void *)base_addr);
+    fprintf(stderr, "  - Stored Relative Addr: %p, Size: %lu\n", info.addr,
+            info.size);
+    fprintf(stderr, "  - Calculated Real Addr: %p\n", real_addr);
+#endif
+
+    // 基本的健全性检查
+    if (info.addr == nullptr || info.size == 0) {
+#ifdef IC_DEBUG
+      fprintf(stderr,
+              "[IC-RUNTIME] !! ERROR: Found null/zero-sized function info at "
+              "index %u.\n",
+              function_index);
+#endif
+      secure_terminate();
+    }
+
+    // 计算当前函数的哈希
+    uint8_t calculated_hash[BLAKE3_OUT_LEN];
+    blake3_hasher hasher;
+    blake3_hasher_init(&hasher);
+    // 使用计算出的真实地址进行哈希
+    blake3_hasher_update(&hasher, real_addr, info.size);
+    blake3_hasher_finalize(&hasher, calculated_hash, BLAKE3_OUT_LEN);
+
+    // 使用加密保护的哈希验证
+    if (!decrypt_and_verify_hash(info.enc_hash, calculated_hash,
+                                 BLAKE3_OUT_LEN)) {
+#ifdef IC_DEBUG
+      fprintf(stderr,
+              "[IC-RUNTIME] !! Verification FAILED for function at index %u.\n",
+              function_index);
+#endif
+      // 检测到内存篡改 (Hooking, patching, etc.) 或哈希被篡改
+      secure_terminate();
+    }
   }
